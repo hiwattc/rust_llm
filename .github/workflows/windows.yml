@@ -170,6 +170,7 @@ jobs:
           # Usage exits 1; a missing DLL would print nothing (0xC0000135).
           if ($out -notmatch "Usage:") { throw "음악 엔진이 실행되지 않음 (exit $LASTEXITCODE)" }
           "음악 엔진 OK"
+          exit 0  # the step would otherwise end with the usage's exit code 1
 
       - uses: actions/upload-artifact@v4
         with:
