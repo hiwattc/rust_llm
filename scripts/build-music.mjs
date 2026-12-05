@@ -24,7 +24,11 @@ if (!existsSync(join(src, "ggml", "CMakeLists.txt"))) {
 const flags = ["-DCMAKE_BUILD_TYPE=Release", "-DGGML_NATIVE=OFF", "-DGGML_BACKEND_DL=OFF", "-DBUILD_SHARED_LIBS=OFF"];
 if (process.arch === "x64") flags.push("-DGGML_AVX=ON", "-DGGML_AVX2=ON", "-DGGML_FMA=ON", "-DGGML_F16C=ON");
 if (backend === "vulkan") flags.push("-DGGML_VULKAN=ON");
-if (backend === "cuda") flags.push("-DGGML_CUDA=ON");
+if (backend === "cuda") {
+  // ggml's default list includes architectures newer than CUDA 12.8 knows (compute_121a):
+  // use the same list as the app (build-windows.ps1 sets CMAKE_CUDA_ARCHITECTURES).
+  flags.push("-DGGML_CUDA=ON", `-DCMAKE_CUDA_ARCHITECTURES=${process.env.CMAKE_CUDA_ARCHITECTURES || "86-real;89-real;120-real"}`);
+}
 if (backend === "metal") flags.push("-DGGML_METAL=ON", "-DGGML_METAL_EMBED_LIBRARY=ON");
 if (backend === "cpu" && process.platform === "darwin") flags.push("-DGGML_METAL=OFF");
 
