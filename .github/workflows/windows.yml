@@ -19,6 +19,7 @@ jobs:
     env:
       # 짧은 경로: llama.cpp(특히 CUDA/Vulkan) 빌드가 Windows 경로 길이 제한에 걸리지 않게
       CARGO_TARGET_DIR: C:\t
+      CMAKE_GENERATOR: Ninja
       VULKAN_VERSION: 1.4.313.2
     steps:
       - uses: actions/checkout@v4
@@ -29,6 +30,8 @@ jobs:
           cache: npm
 
       - uses: dtolnay/rust-toolchain@stable
+
+      - uses: ilammy/msvc-dev-cmd@v1
 
       - name: Install Ninja
         run: choco install ninja -y --no-progress
@@ -51,9 +54,23 @@ jobs:
           method: network
           sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "thrust"]'
 
+      - name: Restore build cache
+        uses: actions/cache/restore@v4
+        with:
+          path: C:\t
+          key: target-${{ matrix.backend }}-${{ hashFiles('src-tauri/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: target-${{ matrix.backend }}-${{ hashFiles('src-tauri/Cargo.lock') }}-
+
       - name: Build installer
         shell: pwsh
         run: .\scripts\build-windows.ps1 -Backend ${{ matrix.backend }}
+
+      - name: Save build cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: C:\t
+          key: target-${{ matrix.backend }}-${{ hashFiles('src-tauri/Cargo.lock') }}-${{ github.sha }}
 
       # ── 검증 ────────────────────────────────────────────────────────────
       - name: Install silently and check DLL dependencies
@@ -87,18 +104,23 @@ jobs:
         run: |
           $p = Start-Process $env:APP_EXE -PassThru
           Start-Sleep 15
-          if ($p.HasExited) { throw "앱이 바로 종료됨 (exit code $($p.ExitCode))" }
+          if ($p.HasExited) {
+            # 어느 모듈에서 죽었는지 (Windows 오류 보고)
+            Get-WinEvent -FilterHashtable @{ LogName = "Application"; Id = 1000 } -MaxEvents 3 -ErrorAction SilentlyContinue | ForEach-Object { $_.Message }
+            throw "앱이 바로 종료됨 (exit code $($p.ExitCode))"
+          }
           Stop-Process $p
           "앱 실행 OK"
 
       - name: Inference smoke test (engine CLI, Qwen3 0.6B on CPU)
-        if: matrix.backend == 'vulkan'
+        if: always() && matrix.backend == 'vulkan'
         shell: pwsh
         working-directory: src-tauri
         run: |
           cargo build --release --example chat --features vulkan
           if ($LASTEXITCODE) { throw "example build failed" }
           curl.exe -sSfL -o "$env:RUNNER_TEMP\q.gguf" "https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q4_K_M.gguf"
+          $env:RUST_LLM_VERBOSE = "1"
           & "$env:CARGO_TARGET_DIR\release\examples\chat.exe" "$env:RUNNER_TEMP\q.gguf" --prompt "What is 2+3? Answer with one number." --max 64 --no-think 2>&1 | Tee-Object out.txt
           if ($LASTEXITCODE) { throw "inference failed" }
           if (-not (Select-String -Path out.txt -Pattern "tok/s")) { throw "no generation stats" }
