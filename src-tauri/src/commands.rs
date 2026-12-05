@@ -37,7 +37,10 @@ pub fn status(st: St<'_>) -> Status {
 #[tauri::command]
 pub async fn models_list(st: St<'_>) -> Result<Vec<ModelEntry>, String> {
     let st = st.inner().clone();
-    tokio::task::spawn_blocking(move || st.scan_models()).await.map_err(|e| e.to_string())
+    let scan = st.clone();
+    let mut list = tokio::task::spawn_blocking(move || scan.scan_models()).await.map_err(|e| e.to_string())?;
+    st.check_models(&mut list).await;
+    Ok(list)
 }
 
 #[tauri::command]

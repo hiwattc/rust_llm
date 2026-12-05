@@ -65,6 +65,8 @@ interface ModelEntry {
   path: string;
   size: number;
   source: "local" | "ollama" | "lmstudio" | "huggingface";
+  /// llama.cpp cannot open it (Ollama-only GGUF of a newer model).
+  incompatible: boolean;
 }
 interface LoadOptions {
   n_ctx: number;
@@ -619,13 +621,18 @@ async function openModels() {
       const isCur = m.path === cur;
       const isLoading = m.path === loading;
       const row = h(
-        `<div class="model-row${isCur ? " current" : ""}"><span class="name"></span><span class="size">${fmtSize(m.size)}</span><button class="btn small"></button></div>`,
+        `<div class="model-row${isCur ? " current" : ""}${m.incompatible ? " incompatible" : ""}"><span class="name"></span><span class="size">${fmtSize(m.size)}</span><button class="btn small"></button></div>`,
       );
       const nameEl = row.querySelector(".name") as HTMLElement;
       nameEl.textContent = m.name;
       nameEl.title = m.path;
       const btn = row.querySelector("button") as HTMLButtonElement;
-      if (isCur) {
+      if (m.incompatible) {
+        nameEl.appendChild(h(`<span class="tag warn">열 수 없음</span>`));
+        row.title = INCOMPATIBLE_MSG;
+        btn.textContent = "이유";
+        btn.addEventListener("click", () => toast(INCOMPATIBLE_MSG, true));
+      } else if (isCur) {
         btn.textContent = "사용 중";
         btn.disabled = true;
       } else if (isLoading) {
@@ -649,6 +656,9 @@ async function openModels() {
   showModal("모델", body, foot);
   await render();
 }
+
+const INCOMPATIBLE_MSG =
+  "Ollama 전용 형식으로 받아진 모델이라 열 수 없습니다 (Ollama 자체 엔진용). 같은 모델의 Hugging Face GGUF를 위 '모델 받기'에서 받아 사용하세요.";
 
 async function startDownload(spec: string, update: () => void) {
   spec = spec.trim();

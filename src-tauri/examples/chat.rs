@@ -21,9 +21,19 @@ fn main() {
     }
     let models = rust_llm_lib::models::scan(std::path::Path::new("models"), &[]);
     if args.is_empty() || args[0] == "--list" {
+        // Ollama models are dry-run loaded, like the app's model list does.
+        let engine = Engine::spawn();
+        let rt = tokio::runtime::Runtime::new().unwrap();
         for m in &models {
-            println!("{:<12} {:>8.2} GB  {}", m.source, m.size as f64 / 1e9, m.name);
+            let mut note = String::new();
+            if m.source == "ollama" {
+                let t = std::time::Instant::now();
+                let ok = rt.block_on(engine.probe(m.path.clone()));
+                note = format!("  [{} {}ms]", if ok == Some(false) { "열 수 없음" } else { "OK" }, t.elapsed().as_millis());
+            }
+            println!("{:<12} {:>8.2} GB  {}{note}", m.source, m.size as f64 / 1e9, m.name);
         }
+        engine.shutdown_blocking();
         return;
     }
     let target = &args[0];

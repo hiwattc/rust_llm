@@ -138,6 +138,8 @@ enum Cmd {
     /// Free everything (model, context, backend) and end the worker thread.
     Shutdown { reply: oneshot::Sender<()> },
     Generate { messages: Vec<ChatMessage>, opts: GenOptions, cancel: Arc<AtomicBool>, sink: Sink },
+    /// Can llama.cpp open this GGUF? (`None` = could not check)
+    Probe { path: PathBuf, reply: oneshot::Sender<Option<bool>> },
 }
 
 #[derive(Default)]
@@ -191,6 +193,21 @@ impl Engine {
         let (reply, rx) = oneshot::channel();
         self.tx.send(Cmd::Load { path, opts, progress, reply }).map_err(|_| "엔진이 종료되었습니다".to_string())?;
         rx.await.map_err(|_| "엔진이 종료되었습니다".to_string())?
+    }
+
+    /// Checks whether llama.cpp can open a GGUF: reads the metadata and tensor layout only (no
+    /// weights, no memory allocated). `None` while a model is loading or generating, so the check
+    /// never waits behind a long reply.
+    pub async fn probe(&self, path: PathBuf) -> Option<bool> {
+        {
+            let s = self.shared.lock().unwrap();
+            if s.busy || s.loading.is_some() {
+                return None;
+            }
+        }
+        let (reply, rx) = oneshot::channel();
+        self.tx.send(Cmd::Probe { path, reply }).ok()?;
+        rx.await.ok().flatten()
     }
 
     pub async fn unload(&self) {
@@ -274,6 +291,9 @@ fn worker(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>, gpu_tx: std::sync::mpsc
                     }
                 }
             }
+            Cmd::Probe { path, reply } => {
+                let _ = reply.send(Some(probe_model(&backend, &path)));
+            }
             other => fail(other, "로드된 모델이 없습니다"),
         }
     }
@@ -296,6 +316,9 @@ fn fail(cmd: Cmd, msg: &str) {
             let _ = reply.send(());
         }
         Cmd::Generate { mut sink, .. } => sink(GenEvent::Done(Err(msg.to_string()))),
+        Cmd::Probe { reply, .. } => {
+            let _ = reply.send(None);
+        }
     }
 }
 
@@ -401,6 +424,16 @@ fn context_params(opts: &LoadOptions, n_ctx: u32) -> LlamaContextParams {
         cparams = cparams.with_type_k(KvCacheType::Q8_0).with_type_v(KvCacheType::Q8_0);
     }
     cparams
+}
+
+/// Dry-run load: hyperparameters and tensor list are validated, nothing is allocated or read.
+/// Catches GGUFs llama.cpp cannot open, e.g. Ollama's own variants of newer models.
+fn probe_model(backend: &LlamaBackend, path: &Path) -> bool {
+    if check_gguf(path).is_err() {
+        return false;
+    }
+    let params = LlamaModelParams::default().with_n_gpu_layers(0).with_no_alloc(true);
+    LlamaModel::load_from_file(backend, path, &params).is_ok()
 }
 
 fn check_gguf(path: &Path) -> Result<(), String> {
@@ -573,6 +606,9 @@ fn run_loaded(
             Cmd::Unload { reply } => {
                 let _ = reply.send(());
                 break None;
+            }
+            Cmd::Probe { path, reply } => {
+                let _ = reply.send(Some(probe_model(backend, &path)));
             }
             other @ (Cmd::Load { .. } | Cmd::Shutdown { .. }) => break Some(other),
         }

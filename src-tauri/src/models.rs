@@ -17,6 +17,8 @@ pub struct ModelEntry {
     pub size: u64,
     /// "local" | "ollama" | "lmstudio" | "huggingface"
     pub source: &'static str,
+    /// llama.cpp cannot open it (checked for Ollama models only, see `AppState::check_models`).
+    pub incompatible: bool,
 }
 
 pub fn scan(app_models: &Path, extra_dirs: &[PathBuf]) -> Vec<ModelEntry> {
@@ -84,6 +86,7 @@ fn scan_dir(dir: &Path, source: &'static str, depth: u32, out: &mut Vec<ModelEnt
                 path,
                 size: md.len(),
                 source,
+                incompatible: false,
             });
         }
     }
@@ -137,7 +140,7 @@ fn scan_ollama(out: &mut Vec<ModelEntry>) {
             let Some(digest) = layer.get("digest").and_then(|d| d.as_str()) else { continue };
             let blob = root.join("blobs").join(digest.replace(':', "-"));
             if let Ok(md) = std::fs::metadata(&blob) {
-                out.push(ModelEntry { name: name.clone(), path: blob, size: md.len(), source: "ollama" });
+                out.push(ModelEntry { name: name.clone(), path: blob, size: md.len(), source: "ollama", incompatible: false });
             }
         }
     }

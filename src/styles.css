@@ -140,6 +140,9 @@ details.think .think-body { white-space: pre-wrap; margin-top: 4px; }
 .model-row:hover { background: var(--bg-hover); }
 .model-row.current { background: var(--bg-selected); }
 .model-row .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.model-row.incompatible .name { color: var(--text-subtle); }
+.model-row .tag { display: inline-block; margin-left: 8px; padding: 0 6px; border-radius: 4px; font-size: 11px; line-height: 18px; vertical-align: 1px; }
+.model-row .tag.warn { color: var(--warn); border: 1px solid currentColor; }
 .model-row .size { color: var(--text-subtle); font-size: var(--fs-small); white-space: nowrap; }
 .src { font-size: 10px; border-radius: 4px; padding: 1px 6px; background: var(--bg-control); color: var(--text-muted); }
 .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }

@@ -32,6 +32,8 @@ pub struct AppState {
     pub api: Mutex<Option<ApiHandle>>,
     /// Serialises model switches so two requests cannot load at the same time.
     load_lock: tokio::sync::Mutex<()>,
+    /// `check_models` results: path → (file size, opens in llama.cpp).
+    probes: Mutex<HashMap<PathBuf, (u64, bool)>>,
 }
 
 #[derive(Clone, Serialize)]
@@ -55,6 +57,7 @@ impl AppState {
             next_id: AtomicU64::new(1),
             api: Mutex::new(None),
             load_lock: tokio::sync::Mutex::new(()),
+            probes: Mutex::new(HashMap::new()),
         }
     }
 
@@ -90,6 +93,26 @@ impl AppState {
     pub fn scan_models(&self) -> Vec<ModelEntry> {
         let dirs = self.settings.lock().unwrap().model_dirs.clone();
         models::scan(&self.models_dir, &dirs)
+    }
+
+    /// Marks Ollama models llama.cpp cannot open (Ollama-only GGUF variants of newer models such
+    /// as gemma4 / qwen3.5). Other sources ship standard GGUF and are not checked. Each file is
+    /// checked once (a dry-run load, ~tens of ms) and cached by size.
+    pub async fn check_models(&self, list: &mut [ModelEntry]) {
+        for m in list.iter_mut().filter(|m| m.source == "ollama") {
+            let cached = self.probes.lock().unwrap().get(&m.path).filter(|(size, _)| *size == m.size).map(|(_, ok)| *ok);
+            let ok = match cached {
+                Some(ok) => Some(ok),
+                None => {
+                    let r = self.engine.probe(m.path.clone()).await;
+                    if let Some(ok) = r {
+                        self.probes.lock().unwrap().insert(m.path.clone(), (m.size, ok));
+                    }
+                    r
+                }
+            };
+            m.incompatible = ok == Some(false);
+        }
     }
 
     /// A model name as shown in the list (`qwen2.5:7b`, file name without `.gguf`), or a path.
