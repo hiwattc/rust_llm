@@ -96,6 +96,9 @@ jobs:
           $mustShip = @("msvcp140.dll", "vcruntime140.dll")
           if ("${{ matrix.backend }}" -eq "cuda") { $mustShip += @("cublas64_12.dll", "cublasLt64_12.dll", "cudart64_12.dll") }
           foreach ($d in $mustShip) { if (-not (Test-Path (Join-Path $dir $d))) { throw "동봉 누락: $d" } }
+          $crt = [version](Get-Item (Join-Path $dir "msvcp140.dll")).VersionInfo.FileVersionRaw
+          "동봉 msvcp140.dll $crt"
+          if ($crt -lt [version]"14.40") { throw "동봉한 MSVC 런타임이 오래됨: $crt" }
           "OK"
 
       - name: Launch app (vulkan; runner has no GPU → CPU)

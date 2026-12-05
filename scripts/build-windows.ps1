@@ -32,8 +32,13 @@ $dlls = New-Object System.Collections.Generic.List[string]
 # MSVC 런타임 (llama.cpp가 C++ 표준 라이브러리 msvcp140.dll을 씀). 설치 안 된 PC에서도 실행되도록 앱에 넣는다.
 $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
 if (-not (Test-Path $vswhere)) { throw "Visual Studio Build Tools(C++ 데스크톱 개발)를 설치하세요." }
-$crtDll = & $vswhere -latest -products * -find "VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT\msvcp140.dll" | Select-Object -First 1
+# 가장 새 버전을 고른다: 최신 컴파일러로 빌드한 코드는 옛 msvcp140.dll(14.29 등)에서 std::mutex 크래시가 난다.
+$crtDll = & $vswhere -latest -products * -find "VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT\msvcp140.dll" |
+    Sort-Object { [version](Get-Item $_).VersionInfo.FileVersionRaw } -Descending | Select-Object -First 1
 if (-not $crtDll) { throw "MSVC 재배포 런타임을 찾지 못했습니다 (Visual Studio의 C++ 도구 설치 확인)." }
+$crtVer = [version](Get-Item $crtDll).VersionInfo.FileVersionRaw
+if ($crtVer -lt [version]"14.40") { throw "MSVC 런타임이 너무 오래됐습니다 ($crtVer). Visual Studio 2022를 최신으로 업데이트하세요." }
+Write-Host "MSVC 런타임 $crtVer : $(Split-Path $crtDll)"
 Get-ChildItem (Split-Path $crtDll) -Filter *.dll | ForEach-Object { $dlls.Add($_.FullName) }
 
 # MSVC 개발 환경 (cl/link를 PATH에). "Developer PowerShell"에서 실행했다면 이미 되어 있음.
