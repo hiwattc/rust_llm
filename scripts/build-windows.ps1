@@ -36,6 +36,19 @@ $crtDll = & $vswhere -latest -products * -find "VC\Redist\MSVC\*\x64\Microsoft.V
 if (-not $crtDll) { throw "MSVC 재배포 런타임을 찾지 못했습니다 (Visual Studio의 C++ 도구 설치 확인)." }
 Get-ChildItem (Split-Path $crtDll) -Filter *.dll | ForEach-Object { $dlls.Add($_.FullName) }
 
+# MSVC 개발 환경 (cl/link를 PATH에). "Developer PowerShell"에서 실행했다면 이미 되어 있음.
+if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
+    $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+    if (-not $vs) { throw "Visual Studio의 C++ 빌드 도구(MSVC x64)를 찾지 못했습니다." }
+    Import-Module (Join-Path $vs "Common7\Tools\Microsoft.VisualStudio.DevShell.dll")
+    Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments "-arch=x64 -host_arch=x64" | Out-Null
+}
+# llama.cpp는 Ninja로 빌드 (Visual Studio 생성기는 Vulkan 셰이더 생성 단계를 병렬 빌드에서 순서가 꼬여 실패함)
+if (-not $env:CMAKE_GENERATOR) {
+    Need ninja "Ninja를 설치하세요 (winget install Ninja-build.Ninja)."
+    $env:CMAKE_GENERATOR = "Ninja"
+}
+
 $features = @()
 switch ($Backend) {
     "vulkan" {

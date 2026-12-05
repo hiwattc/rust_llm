@@ -30,6 +30,9 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
+      - name: Install Ninja
+        run: choco install ninja -y --no-progress
+
       - name: Install Vulkan SDK
         if: matrix.backend == 'vulkan'
         shell: pwsh
@@ -46,7 +49,7 @@ jobs:
           # 12.8: RTX 50(Blackwell)을 지원하는 첫 버전 → 필요한 드라이버 버전이 가장 낮음
           cuda: "12.8.1"
           method: network
-          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "thrust", "visual_studio_integration"]'
+          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "thrust"]'
 
       - name: Build installer
         shell: pwsh
