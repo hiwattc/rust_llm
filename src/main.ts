@@ -1,9 +1,10 @@
-import { Channel, invoke } from "@tauri-apps/api/core";
+import { Channel, convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { escapeHtml, renderMarkdown } from "./markdown";
+import { previewDocument } from "./preview";
 
 // ---------- types (mirror the Rust side) ----------
 interface Stats {
@@ -122,6 +123,11 @@ const els = {
   overlay: $("overlay"),
   modal: $("modal"),
   toast: $("toast"),
+  app: $("app"),
+  preview: $("preview"),
+  previewBody: $("preview-body"),
+  previewTitle: document.querySelector(".preview-title") as HTMLElement,
+  previewWide: $("preview-wide"),
 };
 
 let status: Status | null = null;
@@ -459,6 +465,12 @@ els.messages.addEventListener("click", async (ev) => {
     openUrl(a.href).catch((e) => toast(errText(e), true));
     return;
   }
+  if (t.dataset.run) {
+    const block = t.closest(".code") as HTMLElement | null;
+    const doc = block && previewDocument(block.dataset.lang ?? "", block.querySelector("code")?.textContent ?? "");
+    if (doc) runPreview(doc, block.dataset.lang || "html");
+    return;
+  }
   if (t.dataset.copy) {
     const code = t.closest(".code")?.querySelector("code")?.textContent ?? "";
     await navigator.clipboard.writeText(code);
@@ -487,6 +499,50 @@ els.messages.addEventListener(
   },
   true,
 );
+
+// ---------- preview (run model-written HTML) ----------
+// The page runs in a sandboxed iframe without allow-same-origin: an opaque origin that cannot touch
+// this document or call the backend. See src-tauri/src/preview.rs.
+let previewId: number | null = null;
+
+async function runPreview(doc: string, lang: string) {
+  try {
+    previewId = await invoke<number>("preview_put", { html: doc });
+  } catch (e) {
+    toast(errText(e), true);
+    return;
+  }
+  const m = doc.match(/<title[^>]*>([^<]*)<\/title>/i);
+  els.previewTitle.textContent = m?.[1].trim() || `미리보기 · ${lang}`;
+  els.preview.classList.remove("hidden");
+  els.app.classList.add("with-preview");
+  loadPreview();
+}
+
+function loadPreview() {
+  if (previewId === null) return;
+  const frame = document.createElement("iframe");
+  frame.setAttribute("sandbox", "allow-scripts allow-forms allow-modals allow-pointer-lock allow-downloads");
+  frame.setAttribute("allow", "fullscreen");
+  frame.src = convertFileSrc(String(previewId), "preview");
+  els.previewBody.replaceChildren(frame);
+}
+
+function closePreview() {
+  els.preview.classList.add("hidden");
+  els.app.classList.remove("with-preview", "preview-wide");
+  els.previewBody.replaceChildren();
+}
+
+$("preview-reload").addEventListener("click", loadPreview);
+$("preview-close").addEventListener("click", closePreview);
+els.previewWide.addEventListener("click", () => {
+  const wide = els.app.classList.toggle("preview-wide");
+  els.previewWide.textContent = wide ? "좁게" : "넓게";
+});
+$("preview-browser").addEventListener("click", () => {
+  if (previewId !== null) invoke("preview_open_browser", { id: previewId }).catch((e) => toast(errText(e), true));
+});
 
 // ---------- composer ----------
 function autosize() {
@@ -803,6 +859,7 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     if (!els.overlay.classList.contains("hidden")) closeModal();
     else if (generating) stopGeneration();
+    else if (!els.preview.classList.contains("hidden")) closePreview();
   }
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "n") {
     e.preventDefault();

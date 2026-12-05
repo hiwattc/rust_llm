@@ -41,6 +41,17 @@
           <div id="hint" class="hint"></div>
         </footer>
       </main>
+      <aside id="preview" class="preview hidden">
+        <div class="preview-head">
+          <span class="preview-title">미리보기</span>
+          <span class="spacer"></span>
+          <button class="btn ghost small" id="preview-reload" title="처음부터 다시 실행">↻ 다시 실행</button>
+          <button class="btn ghost small" id="preview-wide" title="미리보기 넓게/좁게">넓게</button>
+          <button class="btn ghost small" id="preview-browser" title="기본 브라우저에서 열기">브라우저</button>
+          <button class="close" id="preview-close" title="닫기 (Esc)">✕</button>
+        </div>
+        <div class="preview-body" id="preview-body"></div>
+      </aside>
     </div>
 
     <div id="overlay" class="overlay hidden">

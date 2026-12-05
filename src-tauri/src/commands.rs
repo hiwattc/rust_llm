@@ -218,3 +218,25 @@ pub fn open_models_dir(st: St<'_>) -> Result<(), String> {
     std::fs::create_dir_all(&st.models_dir).map_err(|e| e.to_string())?;
     tauri_plugin_opener::open_path(&st.models_dir, None::<&str>).map_err(|e| e.to_string())
 }
+
+/// Store a page for the preview pane; the UI loads it from the `preview` scheme by this id.
+#[tauri::command]
+pub fn preview_put(previews: tauri::State<'_, crate::preview::Previews>, html: String) -> u64 {
+    previews.put(html)
+}
+
+/// Open a stored preview page in the default browser (as a temp file).
+#[tauri::command]
+pub fn preview_open_browser(
+    app: tauri::AppHandle,
+    previews: tauri::State<'_, crate::preview::Previews>,
+    id: u64,
+) -> Result<(), String> {
+    use tauri::Manager;
+    let html = previews.get(id).ok_or("미리보기가 만료되었습니다. 다시 실행하세요.")?;
+    let dir = app.path().app_cache_dir().map_err(|e| e.to_string())?.join("preview");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let file = dir.join(format!("preview-{id}.html"));
+    std::fs::write(&file, html).map_err(|e| format!("임시 파일을 쓰지 못했습니다: {e}"))?;
+    tauri_plugin_opener::open_path(&file, None::<&str>).map_err(|e| e.to_string())
+}

@@ -5,11 +5,13 @@
 //! - `models`   : finding GGUF files (own folder, Ollama, LM Studio, HF cache) and downloads
 //! - `store`    : settings and conversations (JSON files)
 //! - `server`   : Ollama / OpenAI compatible HTTP API on 127.0.0.1
+//! - `preview`  : serving model-written HTML to the sandboxed preview pane
 //! - `commands` : Tauri commands for the UI
 
 mod commands;
 pub mod engine;
 pub mod models;
+pub mod preview;
 pub mod server;
 pub mod state;
 pub mod store;
@@ -34,6 +36,10 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .manage(preview::Previews::default())
+        .register_uri_scheme_protocol("preview", |ctx, req| {
+            preview::respond(&ctx.app_handle().state::<preview::Previews>(), &req)
+        })
         .setup(|app| {
             let config_dir = app.path().app_config_dir()?;
             let data_dir = app.path().app_data_dir()?;
@@ -71,6 +77,8 @@ pub fn run() {
             commands::download_start,
             commands::cancel,
             commands::open_models_dir,
+            commands::preview_put,
+            commands::preview_open_browser,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

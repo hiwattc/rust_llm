@@ -3,6 +3,8 @@
 // app (the webview can call the backend). Supports what chat answers use: fenced code, inline
 // code, headings, lists, quotes, tables, bold/italic/strike, links, horizontal rules.
 
+import { previewDocument } from "./preview";
+
 export function escapeHtml(s: string): string {
   return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
@@ -25,9 +27,12 @@ function inline(src: string): string {
   return s.replace(/\u0000(\d+)\u0000/g, (_, i: string) => codes[Number(i)]);
 }
 
-function codeBlock(lang: string, code: string): string {
+/// `closed`: the fence has ended. Only then does an HTML/SVG block get a run button (a page cut
+/// off mid-stream is not worth running).
+function codeBlock(lang: string, code: string, closed: boolean): string {
   const l = escapeHtml(lang.trim().split(/\s/)[0] || "");
-  return `<div class="code"><div class="code-head"><span>${l || "code"}</span><button class="copy" data-copy="1">복사</button></div><pre><code>${escapeHtml(code)}</code></pre></div>`;
+  const run = closed && previewDocument(lang, code) !== null ? `<button class="copy run" data-run="1" title="미리보기 창에서 실행">▶ 실행</button>` : "";
+  return `<div class="code" data-lang="${l}"><div class="code-head"><span>${l || "code"}</span><span class="code-actions">${run}<button class="copy" data-copy="1">복사</button></span></div><pre><code>${escapeHtml(code)}</code></pre></div>`;
 }
 
 const TABLE_SEP = /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/;
@@ -167,8 +172,9 @@ export function renderMarkdown(src: string): string {
     const code: string[] = [];
     // An unclosed fence (still streaming) runs to the end.
     while (i < lines.length && !lines[i].trim().startsWith(mark)) code.push(lines[i++]);
+    const closed = i < lines.length;
     i++;
-    out.push(codeBlock(lang, code.join("\n")));
+    out.push(codeBlock(lang, code.join("\n"), closed));
   }
   out.push(blocks(text.join("\n")));
   return out.join("");

@@ -12,6 +12,7 @@ Ollama처럼 별도 서버 프로세스를 띄우지 않고, **llama.cpp를 Rust
 - **자동 모델 탐색**: 앱 모델 폴더, 추가한 폴더, **Ollama**(`~/.ollama/models`), **LM Studio**, **Hugging Face 캐시**
 - **모델 받기**: Hugging Face 주소나 `owner/repo/파일.gguf` 입력 → 앱 모델 폴더로 다운로드 (끊기면 이어받기)
 - **스트리밍 채팅**: 마크다운(코드 블록 복사, 표, 목록), 중지, 다시 생성, 대화 자동 저장
+- **HTML 실행 (아티팩트처럼)**: 답변의 ` ```html ` / ` ```svg ` 코드 블록에 `▶ 실행` 버튼 → 오른쪽 미리보기 창에서 바로 실행. `다시 실행`, `넓게`, `브라우저`(기본 브라우저로 열기). 페이지는 앱과 분리된 샌드박스(불투명 origin, 앱 API 접근 불가)에서 돌고, CDN 스크립트는 불러올 수 있습니다.
 - **생각(추론) 모델**: Qwen3 계열 `<think>` 과정을 접이식으로 분리 표시, 상단 `생각` 토글로 켜고 끔
 - **모델 고유 채팅 템플릿**: GGUF 안의 Jinja 템플릿(`tokenizer.chat_template`)을 그대로 렌더 → 신형 모델도 정확한 프롬프트
 - **로컬 API (선택)**: 설정에서 켜면 `127.0.0.1:11435`에 **Ollama 호환** + **OpenAI 호환** API
@@ -112,6 +113,7 @@ src-tauri/src/
   engine.rs    llama.cpp 추론 스레드 (로드·생성·KV 캐시 재사용·샘플링·<think>/정지어 처리)
   template.rs  GGUF Jinja 채팅 템플릿 렌더 (minijinja) → llama.cpp 내장 → ChatML 순 폴백
   models.rs    GGUF 탐색 (앱 폴더·Ollama·LM Studio·HF 캐시), 다운로드(이어받기)
+  preview.rs   HTML 미리보기 페이지 제공 (preview:// 스킴, 샌드박스 iframe용)
   server.rs    Ollama/OpenAI 호환 HTTP API (axum)
   state.rs     명령·API 공유 상태, 모델 전환 직렬화
   store.rs     설정·대화 JSON 저장
@@ -120,4 +122,5 @@ src-tauri/src/
 src/
   main.ts      UI (채팅·모델·설정)
   markdown.ts  HTML 이스케이프 기반 마크다운 렌더러
+  preview.ts   실행 가능한 코드 블록(html/svg) 판별, 미리보기 페이지 생성
 ```
