@@ -11,5 +11,7 @@ fn main() {
             println!("cargo:rustc-link-lib=static=clang_rt.osx");
         }
     }
+    // For finding the dev copy of sidecars (`binaries/<name>-<triple>`).
+    println!("cargo:rustc-env=TARGET_TRIPLE={}", std::env::var("TARGET").unwrap());
     tauri_build::build()
 }

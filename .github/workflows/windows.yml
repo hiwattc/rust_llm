@@ -20,9 +20,13 @@ jobs:
       # 짧은 경로: llama.cpp(특히 CUDA/Vulkan) 빌드가 Windows 경로 길이 제한에 걸리지 않게
       CARGO_TARGET_DIR: C:\t
       CMAKE_GENERATOR: Ninja
+      # 음악 엔진 빌드 폴더 (짧은 경로, 캐시 대상)
+      RUSTLLM_MUSIC_BUILD: C:\m
       VULKAN_VERSION: 1.4.313.2
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
       - uses: actions/setup-node@v4
         with:
@@ -57,9 +61,11 @@ jobs:
       - name: Restore build cache
         uses: actions/cache/restore@v4
         with:
-          path: C:\t
-          key: target-${{ matrix.backend }}-${{ hashFiles('src-tauri/Cargo.lock') }}-${{ github.sha }}
-          restore-keys: target-${{ matrix.backend }}-${{ hashFiles('src-tauri/Cargo.lock') }}-
+          path: |
+            C:\t
+            C:\m
+          key: target-v2-${{ matrix.backend }}-${{ hashFiles('src-tauri/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: target-v2-${{ matrix.backend }}-${{ hashFiles('src-tauri/Cargo.lock') }}-
 
       - name: Build installer
         shell: pwsh
@@ -69,8 +75,10 @@ jobs:
         if: always()
         uses: actions/cache/save@v4
         with:
-          path: C:\t
-          key: target-${{ matrix.backend }}-${{ hashFiles('src-tauri/Cargo.lock') }}-${{ github.sha }}
+          path: |
+            C:\t
+            C:\m
+          key: target-v2-${{ matrix.backend }}-${{ hashFiles('src-tauri/Cargo.lock') }}-${{ github.sha }}
 
       # ── 검증 ────────────────────────────────────────────────────────────
       - name: Install silently and check DLL dependencies
@@ -85,9 +93,12 @@ jobs:
           Add-Content $env:GITHUB_ENV "APP_EXE=$($exe.FullName)"
           $sd = Join-Path $dir "rustllm-imagegen.exe"
           if (-not (Test-Path $sd)) { throw "동봉 누락: rustllm-imagegen.exe" }
+          $mu = Join-Path $dir "rustllm-music.exe"
+          if (-not (Test-Path $mu)) { throw "동봉 누락: rustllm-music.exe" }
+          Add-Content $env:GITHUB_ENV "MUSIC_EXE=$mu"
           Add-Content $env:GITHUB_ENV "IMAGEGEN_EXE=$sd"
           $dumpbin = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -find "VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -First 1
-          $deps = @($exe.FullName, $sd) | ForEach-Object { & $dumpbin /dependents $_ } | Where-Object { $_ -match "^\s+\S+\.dll\s*$" } | ForEach-Object { $_.Trim() } | Sort-Object -Unique
+          $deps = @($exe.FullName, $sd, $mu) | ForEach-Object { & $dumpbin /dependents $_ } | Where-Object { $_ -match "^\s+\S+\.dll\s*$" } | ForEach-Object { $_.Trim() } | Sort-Object -Unique
           "imports: $($deps -join ', ')"
           # 드라이버가 주는 DLL은 제외하고, 나머지는 Windows 시스템에 있거나 설치 폴더에 있어야 함
           $driver = @("nvcuda.dll")
@@ -148,6 +159,23 @@ jobs:
           Get-Content imagegen-err.txt -Tail 5
           if (-not (Test-Path $out)) { throw "이미지가 만들어지지 않음" }
           "PNG {0:N0} bytes" -f (Get-Item $out).Length
+
+      - name: Music engine starts (ace-server /health)
+        if: always()
+        shell: pwsh
+        run: |
+          $models = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\music-models"
+          $p = Start-Process $env:MUSIC_EXE -ArgumentList "--models", $models.FullName, "--port", "18085" -PassThru -RedirectStandardError music-err.txt
+          $ok = $false
+          foreach ($i in 1..40) {
+            Start-Sleep -Milliseconds 500
+            if ($p.HasExited) { break }
+            try { if ((Invoke-RestMethod http://127.0.0.1:18085/health).status -eq "ok") { $ok = $true; break } } catch {}
+          }
+          Get-Content music-err.txt -Tail 15
+          if (-not $p.HasExited) { Stop-Process $p }
+          if (-not $ok) { throw "음악 엔진이 시작되지 않음 (exit $($p.ExitCode))" }
+          "음악 엔진 OK"
 
       - uses: actions/upload-artifact@v4
         with:

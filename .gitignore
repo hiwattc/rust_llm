@@ -6,3 +6,4 @@ models/
 .DS_Store
 dist-win/
 src-tauri/binaries/
+music/build-*/

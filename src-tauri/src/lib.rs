@@ -6,6 +6,7 @@
 //! - `store`    : settings and conversations (JSON files)
 //! - `server`   : Ollama / OpenAI compatible HTTP API on 127.0.0.1
 //! - `images`   : image generation (stable-diffusion.cpp sidecar), presets, serving results
+//! - `music`    : music generation (ACE-Step 1.5 via acestep.cpp's server, sidecar)
 //! - `preview`  : serving model-written HTML to the sandboxed preview pane
 //! - `commands` : Tauri commands for the UI
 
@@ -13,6 +14,7 @@ mod commands;
 pub mod engine;
 pub mod images;
 pub mod models;
+pub mod music;
 pub mod preview;
 pub mod server;
 pub mod state;
@@ -90,8 +92,14 @@ pub fn run() {
             commands::image_download,
             commands::image_generate,
             commands::image_unload,
-            commands::image_open,
-            commands::image_reveal,
+            commands::media_open,
+            commands::media_reveal,
+            commands::music_status,
+            commands::music_set_model,
+            commands::music_download,
+            commands::music_generate,
+            commands::music_unload,
+            commands::music_read,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
@@ -100,6 +108,7 @@ pub fn run() {
             // Free GPU buffers before process exit (Metal asserts otherwise).
             let st = handle.state::<Arc<AppState>>();
             st.images.kill_now();
+            st.music.kill_now();
             st.engine.shutdown_blocking();
         }
     });

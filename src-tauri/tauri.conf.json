@@ -22,7 +22,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: rimg: http://rimg.localhost; connect-src ipc: http://ipc.localhost; frame-src preview: http://preview.localhost"
+      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: rimg: http://rimg.localhost; media-src 'self' blob:; connect-src ipc: http://ipc.localhost; frame-src preview: http://preview.localhost"
     }
   },
   "bundle": {

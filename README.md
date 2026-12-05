@@ -4,7 +4,7 @@ GGUF 모델을 앱 안에서 직접 불러와 채팅하는 가볍고 빠른 로�
 Ollama처럼 별도 서버 프로세스를 띄우지 않고, **llama.cpp를 Rust 앱에 정적으로 넣어** 한 프로세스에서 추론합니다.
 
 - 스택: Tauri v2 + Rust(`llama-cpp-2`, llama.cpp 정적 링크) + Vite/TypeScript(vanilla) — `rust_ssh_term`(termtree)과 같은 구조
-- 앱 크기: 본체 18MB + 이미지 생성 엔진 54MB, 외부 런타임·DLL 없음 (Metal 셰이더도 바이너리에 내장)
+- 앱 크기: 본체 18MB + 이미지 생성 엔진 54MB + 음악 생성 엔진 10MB, 외부 런타임·DLL 없음 (Metal 셰이더도 바이너리에 내장)
 
 ## 기능
 
@@ -19,6 +19,7 @@ Ollama처럼 별도 서버 프로세스를 띄우지 않고, **llama.cpp를 Rust
   | Z-Image-Turbo | 6.7 GB | 고품질·사실적, 간판 글자도 정확, 8단계 | 768px 약 2분 20초 (1024px 4분) |
 
   RTX 30/40/50 같은 NVIDIA GPU에서는 훨씬 빠릅니다. SD 1.x/2.x/SDXL 단일 파일 체크포인트(.safetensors/.gguf)도 `체크포인트 파일 사용…`으로 쓸 수 있습니다. 크기·단계·시드·네거티브 프롬프트는 설정 → 이미지 생성. 결과는 `크게 보기`, `폴더에서 보기`, `다시 생성`(새 시드).
+- **음악 생성 (ACE-Step 1.5)**: 입력창 왼쪽 🎵 버튼으로 음악 모드를 켜고 만들 노래를 설명하면 가사·곡 구성을 쓰고 보컬이 있는 노래(MP3)를 만들어 대화 안에서 바로 재생합니다. 가사를 직접 쓰려면 설명 아래에 `가사:` 줄을 두고 그 아래에 씁니다 (`[Verse]`, `[Chorus]` 같은 구간 표시 가능). 한글로 쓰면 한국어 가사. 길이·언어·연주곡·시드는 설정 → 음악 생성. 모델은 모델 창 → `음악 생성 모델`에서 받기 (5.7GB, 가사 4B 모델은 8.1GB). 엔진: [acestep.cpp](https://github.com/ServeurpersoCom/acestep.cpp) (MIT), 모델 가중치는 ACE Studio · StepFun (MIT).
 - **HTML 실행 (아티팩트처럼)**: 답변의 ` ```html ` / ` ```svg ` 코드 블록에 `▶ 실행` 버튼 → 오른쪽 미리보기 창에서 바로 실행. `다시 실행`, `넓게`, `브라우저`(기본 브라우저로 열기). 페이지는 앱과 분리된 샌드박스(불투명 origin, 앱 API 접근 불가)에서 돌고, CDN 스크립트는 불러올 수 있습니다.
 - **생각(추론) 모델**: Qwen3 계열 `<think>` 과정을 접이식으로 분리 표시, 상단 `생각` 토글로 켜고 끔
 - **모델 고유 채팅 템플릿**: GGUF 안의 Jinja 템플릿(`tokenizer.chat_template`)을 그대로 렌더 → 신형 모델도 정확한 프롬프트
@@ -49,12 +50,14 @@ Ollama처럼 별도 서버 프로세스를 띄우지 않고, **llama.cpp를 Rust
 
 ```bash
 npm install
+git submodule update --init --recursive   # 음악 엔진 소스 (music/acestep.cpp)
 npm run build:imagegen # 이미지 생성 엔진 (처음 한 번, imagegen/ 를 고쳤을 때)
+npm run build:music    # 음악 생성 엔진 (처음 한 번)
 npm run tauri dev      # 개발 실행 (엔진은 imagegen/target/release 에서 찾음)
 npm run build:app      # 배포 빌드: 이미지 엔진 빌드 + 앱에 사이드카로 넣기 (macOS .app/.dmg)
 ```
 
-이미지 생성 엔진(`imagegen/`, stable-diffusion.cpp)은 **별도 프로세스**입니다. stable-diffusion.cpp가 자체 ggml을 갖고 있어 llama.cpp의 ggml과 한 바이너리에 넣으면 심볼이 겹치기 때문입니다. 앱은 엔진을 띄워 stdin/stdout JSON 줄로 제어하고, 중지하면 프로세스를 끝냅니다(모델은 다음 요청에 다시 로드). `npm run tauri build`만 하면 엔진이 빠진 앱이 나옵니다.
+이미지 생성 엔진(`imagegen/`, stable-diffusion.cpp)과 음악 생성 엔진(`music/acestep.cpp`의 `ace-server`)은 **별도 프로세스**입니다. stable-diffusion.cpp가 자체 ggml을 갖고 있어 llama.cpp의 ggml과 한 바이너리에 넣으면 심볼이 겹치기 때문입니다. 앱은 엔진을 띄워 stdin/stdout JSON 줄로 제어하고, 중지하면 프로세스를 끝냅니다(모델은 다음 요청에 다시 로드). `npm run tauri build`만 하면 엔진이 빠진 앱이 나옵니다.
 
 확인 명령:
 
@@ -126,6 +129,7 @@ src-tauri/src/
   template.rs  GGUF Jinja 채팅 템플릿 렌더 (minijinja) → llama.cpp 내장 → ChatML 순 폴백
   models.rs    GGUF 탐색 (앱 폴더·Ollama·LM Studio·HF 캐시), 다운로드(이어받기)
   images.rs    이미지 생성: 모델 프리셋, 엔진 프로세스 관리, 결과 이미지 제공 (rimg:// 스킴)
+  music.rs     음악 생성: ACE-Step 프리셋, 엔진(ace-server) 실행·작업 요청·결과 MP3 저장
   preview.rs   HTML 미리보기 페이지 제공 (preview:// 스킴, 샌드박스 iframe용)
   server.rs    Ollama/OpenAI 호환 HTTP API (axum)
   state.rs     명령·API 공유 상태, 모델 전환 직렬화
@@ -133,6 +137,7 @@ src-tauri/src/
   commands.rs  Tauri 명령
   examples/chat.rs  터미널 채팅/벤치마크
 imagegen/src/main.rs  이미지 생성 엔진 (stable-diffusion.cpp, 앱과 별도 프로세스)
+music/acestep.cpp/    음악 생성 엔진 소스 (git 서브모듈, ace-server를 사이드카로 빌드)
 src/
   main.ts      UI (채팅·모델·설정)
   markdown.ts  HTML 이스케이프 기반 마크다운 렌더러

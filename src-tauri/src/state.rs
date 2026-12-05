@@ -29,6 +29,9 @@ pub struct AppState {
     /// Generated images (served by the `rimg` scheme).
     pub images_dir: PathBuf,
     pub images: crate::images::ImageGen,
+    /// Generated songs.
+    pub music_dir: PathBuf,
+    pub music: crate::music::MusicGen,
     /// Running generations / downloads by id, for stop buttons.
     pub cancels: Mutex<HashMap<u64, Arc<AtomicBool>>>,
     next_id: AtomicU64,
@@ -58,6 +61,8 @@ impl AppState {
             chats: ChatStore::new(data_dir.join("chats")),
             images_dir: data_dir.join("images"),
             images: crate::images::ImageGen::new(),
+            music_dir: data_dir.join("music"),
+            music: crate::music::MusicGen::new(),
             cancels: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
             api: Mutex::new(None),

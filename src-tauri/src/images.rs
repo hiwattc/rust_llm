@@ -490,7 +490,7 @@ async fn send(p: &mut Proc, v: &serde_json::Value) -> Result<(), String> {
     p.stdin.flush().await.map_err(|_| "이미지 생성 엔진과 연결이 끊겼습니다".to_string())
 }
 
-fn kill_pid(pid: u32) {
+pub fn kill_pid(pid: u32) {
     #[cfg(unix)]
     {
         let _ = std::process::Command::new("kill").arg("-9").arg(pid.to_string()).status();

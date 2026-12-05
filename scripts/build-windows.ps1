@@ -6,7 +6,7 @@
 #
 # 필요: Visual Studio 2022 Build Tools(C++), CMake, Rust(msvc), Node 18+
 #       vulkan → Vulkan SDK (VULKAN_SDK 환경변수), cuda → CUDA Toolkit 12.8+ (CUDA_PATH 환경변수)
-# 결과: dist-win\RustLLM_<버전>_x64_<backend>-setup.exe (이미지 생성 엔진 rustllm-imagegen.exe 포함)
+# 결과: dist-win\RustLLM_<버전>_x64_<backend>-setup.exe (이미지·음악 생성 엔진 rustllm-imagegen.exe, rustllm-music.exe 포함)
 
 param(
     [ValidateSet("vulkan", "cuda", "cpu")]
@@ -80,12 +80,15 @@ switch ($Backend) {
 # 이미지 생성 엔진 (stable-diffusion.cpp). ggml이 llama.cpp와 겹치므로 별도 exe로 만들어 앱 옆에 넣는다.
 node scripts\build-imagegen.mjs $Backend
 if ($LASTEXITCODE) { throw "이미지 생성 엔진 빌드 실패" }
+# 음악 생성 엔진 (acestep.cpp, music/acestep.cpp 서브모듈)
+node scripts\build-music.mjs $Backend
+if ($LASTEXITCODE) { throw "음악 생성 엔진 빌드 실패" }
 
 # DLL을 설치 폴더(exe 옆)에 넣고, 이미지 생성 엔진을 사이드카로 넣는 Tauri 설정 조각
 $resources = [ordered]@{}
 foreach ($d in $dlls) { $resources[$d] = Split-Path $d -Leaf }
 $cfg = Join-Path ([System.IO.Path]::GetTempPath()) "rustllm-bundle-$Backend.json"
-@{ bundle = @{ resources = $resources; externalBin = @("binaries/rustllm-imagegen") } } | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8 $cfg
+@{ bundle = @{ resources = $resources; externalBin = @("binaries/rustllm-imagegen", "binaries/rustllm-music") } } | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8 $cfg
 Write-Host "동봉 DLL:"; $resources.Values | ForEach-Object { Write-Host "  $_" }
 
 if (-not (Test-Path node_modules)) { npm ci; if ($LASTEXITCODE) { throw "npm ci 실패" } }

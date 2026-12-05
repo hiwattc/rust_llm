@@ -21,6 +21,28 @@ pub struct Settings {
     pub auto_load: bool,
     pub last_model: Option<PathBuf>,
     pub image: ImageSettings,
+    pub music: MusicSettings,
+}
+
+/// Music generation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MusicSettings {
+    /// Preset id (`music::PRESETS`).
+    pub model: Option<String>,
+    /// Seconds; 0 = the model decides.
+    pub duration: f32,
+    /// Lyrics language ("ko", "en", ...); empty = detect.
+    pub language: String,
+    pub instrumental: bool,
+    /// Negative = random.
+    pub seed: i64,
+}
+
+impl Default for MusicSettings {
+    fn default() -> Self {
+        Self { model: None, duration: 0.0, language: String::new(), instrumental: false, seed: -1 }
+    }
 }
 
 /// Image generation. 0 values mean the model's default.
@@ -56,6 +78,7 @@ impl Default for Settings {
             auto_load: true,
             last_model: None,
             image: ImageSettings::default(),
+            music: MusicSettings::default(),
         }
     }
 }

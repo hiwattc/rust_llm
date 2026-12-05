@@ -10,6 +10,7 @@ use tauri::ipc::Channel;
 
 use crate::engine::{EngineStatus, GenEvent, GenStats, ModelInfo};
 use crate::images::{self, GenRequest, ImageEvent, ImageMeta};
+use crate::music;
 use crate::models::{self, DownloadProgress, ModelEntry};
 use crate::state::AppState;
 use crate::store::{Chat, ChatSummary, Settings};
@@ -146,6 +147,11 @@ pub fn chat_delete(st: St<'_>, id: String) -> Result<(), String> {
                 && images::valid_image_name(f)
             {
                 let _ = std::fs::remove_file(st.images_dir.join(f));
+            }
+            if let Some(f) = m.extra.get("music").and_then(|i| i["file"].as_str())
+                && valid_song_name(f)
+            {
+                let _ = std::fs::remove_file(st.music_dir.join(f));
             }
         }
     }
@@ -297,16 +303,22 @@ pub enum ImageDownloadEvent {
 #[tauri::command]
 pub fn image_download(st: St<'_>, preset: String, on_event: Channel<ImageDownloadEvent>) -> Result<u64, String> {
     let p = images::preset(&preset).ok_or("알 수 없는 이미지 모델입니다")?;
+    let dir = images::image_models_dir(&st.models_dir);
+    let urls: Vec<String> =
+        p.files.iter().map(|(_, u)| u.to_string()).filter(|u| !dir.join(images::file_name(u)).is_file()).collect();
+    Ok(start_downloads(st.inner(), dir, urls, on_event))
+}
+
+/// Downloads `urls` into `dir` one after another, reporting per-file progress.
+fn start_downloads(st: &Arc<AppState>, dir: PathBuf, urls: Vec<String>, on_event: Channel<ImageDownloadEvent>) -> u64 {
     let id = st.new_id();
     let cancel = Arc::new(AtomicBool::new(false));
     st.register_cancel(id, cancel.clone());
-    let st2 = st.inner().clone();
+    let st2 = st.clone();
     tauri::async_runtime::spawn(async move {
-        let dir = images::image_models_dir(&st2.models_dir);
-        let todo: Vec<&str> = p.files.iter().map(|(_, u)| *u).filter(|u| !dir.join(images::file_name(u)).is_file()).collect();
-        let count = todo.len();
+        let count = urls.len();
         let mut result = Ok(());
-        for (index, url) in todo.into_iter().enumerate() {
+        for (index, url) in urls.iter().enumerate() {
             let file = images::file_name(url).to_string();
             let ch = on_event.clone();
             let f2 = file.clone();
@@ -330,7 +342,7 @@ pub fn image_download(st: St<'_>, preset: String, on_event: Channel<ImageDownloa
             Err(message) => ImageDownloadEvent::Error { message },
         });
     });
-    Ok(id)
+    id
 }
 
 /// Generates one image with the selected image model. Stop with `cancel(id)`.
@@ -400,24 +412,139 @@ pub async fn image_unload(st: St<'_>) -> Result<(), String> {
     Ok(())
 }
 
-fn image_path(st: &AppState, file: &str) -> Result<PathBuf, String> {
-    if !images::valid_image_name(file) {
-        return Err("잘못된 이미지 이름입니다".into());
+fn media_path(st: &AppState, kind: &str, file: &str) -> Result<PathBuf, String> {
+    let (ok, dir) = match kind {
+        "image" => (images::valid_image_name(file), &st.images_dir),
+        "music" => (valid_song_name(file), &st.music_dir),
+        _ => (false, &st.images_dir),
+    };
+    if !ok {
+        return Err("잘못된 파일 이름입니다".into());
     }
-    let p = st.images_dir.join(file);
-    if p.is_file() { Ok(p) } else { Err("이미지 파일이 없습니다".into()) }
+    let p = dir.join(file);
+    if p.is_file() { Ok(p) } else { Err("파일이 없습니다".into()) }
 }
 
-/// Opens a generated image in the default viewer.
+/// Opens a generated image / song with the default app.
 #[tauri::command]
-pub fn image_open(st: St<'_>, file: String) -> Result<(), String> {
-    let p = image_path(&st, &file)?;
+pub fn media_open(st: St<'_>, kind: String, file: String) -> Result<(), String> {
+    let p = media_path(&st, &kind, &file)?;
     tauri_plugin_opener::open_path(&p, None::<&str>).map_err(|e| e.to_string())
 }
 
-/// Shows a generated image in Finder / Explorer.
+/// Shows a generated image / song in Finder / Explorer.
 #[tauri::command]
-pub fn image_reveal(st: St<'_>, file: String) -> Result<(), String> {
-    let p = image_path(&st, &file)?;
+pub fn media_reveal(st: St<'_>, kind: String, file: String) -> Result<(), String> {
+    let p = media_path(&st, &kind, &file)?;
     tauri_plugin_opener::reveal_item_in_dir(&p).map_err(|e| e.to_string())
+}
+
+// ---------- music generation ----------
+
+fn valid_song_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() < 128
+        && name.ends_with(".mp3")
+        && !name.starts_with('.')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+#[derive(Serialize)]
+pub struct MusicStatus {
+    presets: Vec<music::PresetInfo>,
+    model: Option<String>,
+    model_name: Option<String>,
+    engine: bool,
+}
+
+#[tauri::command]
+pub fn music_status(st: St<'_>) -> MusicStatus {
+    let model = st.settings().music.model;
+    MusicStatus {
+        presets: music::preset_infos(&st.models_dir),
+        model_name: model.as_deref().and_then(music::preset).map(|p| p.name.to_string()),
+        model,
+        engine: music::sidecar_path().is_some(),
+    }
+}
+
+#[tauri::command]
+pub fn music_set_model(st: St<'_>, model: Option<String>) -> Result<(), String> {
+    st.update_settings(|s| s.music.model = model)?;
+    Ok(())
+}
+
+/// Downloads the missing files of a music preset into `models/music/`.
+#[tauri::command]
+pub fn music_download(st: St<'_>, preset: String, on_event: Channel<ImageDownloadEvent>) -> Result<u64, String> {
+    let p = music::preset(&preset).ok_or("알 수 없는 음악 모델입니다")?;
+    let dir = music::music_models_dir(&st.models_dir);
+    let urls: Vec<String> = p.files.iter().filter(|f| !dir.join(f).is_file()).map(|f| music::file_url(f)).collect();
+    Ok(start_downloads(st.inner(), dir, urls, on_event))
+}
+
+/// Generates one song with the selected music model. Stop with `cancel(id)`.
+#[tauri::command]
+pub fn music_generate(st: St<'_>, req: music::SongRequest, on_event: Channel<music::MusicEvent>) -> Result<u64, String> {
+    let model = st.settings().music.model.ok_or("음악 모델이 선택되지 않았습니다. 모델 창의 '음악 생성 모델'에서 고르세요.")?;
+    let preset = music::preset(&model).ok_or("알 수 없는 음악 모델입니다")?;
+    let dir = music::music_models_dir(&st.models_dir);
+    if !preset.files.iter().all(|f| dir.join(f).is_file()) {
+        return Err(format!("{} 모델 파일이 없습니다. 모델 창에서 먼저 받으세요.", preset.name));
+    }
+    if req.caption.trim().is_empty() {
+        return Err("만들 음악을 설명해 주세요".into());
+    }
+    std::fs::create_dir_all(&st.music_dir).map_err(|e| format!("음악 폴더를 만들 수 없습니다: {e}"))?;
+    let id = st.new_id();
+    let cancel = Arc::new(AtomicBool::new(false));
+    st.register_cancel(id, cancel.clone());
+    let st2 = st.inner().clone();
+    tauri::async_runtime::spawn(async move {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
+        let file = format!("{stamp}-{id}.mp3");
+        let out = st2.music_dir.join(&file);
+        let t = std::time::Instant::now();
+        let ch = on_event.clone();
+        let res = st2
+            .music
+            .generate(preset, &st2.models_dir, &req, &out, &cancel, move |ev| {
+                let _ = ch.send(ev);
+            })
+            .await;
+        st2.finish(id);
+        let _ = on_event.send(match res {
+            Ok(song) => music::MusicEvent::Done {
+                song: music::SongMeta {
+                    file,
+                    prompt: req.caption.clone(),
+                    caption: song["caption"].as_str().unwrap_or(&req.caption).to_string(),
+                    lyrics: song["lyrics"].as_str().unwrap_or("").to_string(),
+                    model: preset.name.to_string(),
+                    duration: song["duration"].as_f64().unwrap_or(0.0),
+                    bpm: song["bpm"].as_i64().unwrap_or(0),
+                    keyscale: song["keyscale"].as_str().unwrap_or("").to_string(),
+                    language: song["vocal_language"].as_str().unwrap_or("").to_string(),
+                    seed: song["seed"].as_i64().unwrap_or(req.seed),
+                    ms: t.elapsed().as_millis() as u64,
+                },
+            },
+            Err(message) => music::MusicEvent::Error { message },
+        });
+    });
+    Ok(id)
+}
+
+/// Stops the music engine (frees its memory).
+#[tauri::command]
+pub async fn music_unload(st: St<'_>) -> Result<(), String> {
+    st.music.unload().await;
+    Ok(())
+}
+
+/// The MP3 bytes of a generated song (played through a blob: URL).
+#[tauri::command]
+pub fn music_read(st: St<'_>, file: String) -> Result<tauri::ipc::Response, String> {
+    let p = media_path(&st, "music", &file)?;
+    std::fs::read(&p).map(tauri::ipc::Response::new).map_err(|e| format!("음악 파일을 읽을 수 없습니다: {e}"))
 }

@@ -10,7 +10,8 @@
     "tauri": "tauri",
     "test": "vitest run",
     "build:imagegen": "node scripts/build-imagegen.mjs",
-    "build:app": "node scripts/build-imagegen.mjs && tauri build --config src-tauri/tauri.imagegen.conf.json"
+    "build:app": "node scripts/build-imagegen.mjs && node scripts/build-music.mjs && tauri build --config src-tauri/tauri.sidecars.conf.json",
+    "build:music": "node scripts/build-music.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.12.4",

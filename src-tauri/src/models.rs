@@ -26,7 +26,8 @@ pub fn scan(app_models: &Path, extra_dirs: &[PathBuf]) -> Vec<ModelEntry> {
     scan_dir(app_models, "local", 4, &mut out);
     // Image model files (`models/image/`) are not chat models.
     let image_dir = crate::images::image_models_dir(app_models);
-    out.retain(|m| !m.path.starts_with(&image_dir));
+    let music_dir = crate::music::music_models_dir(app_models);
+    out.retain(|m| !m.path.starts_with(&image_dir) && !m.path.starts_with(&music_dir));
     for d in extra_dirs {
         scan_dir(d, "local", 4, &mut out);
     }
