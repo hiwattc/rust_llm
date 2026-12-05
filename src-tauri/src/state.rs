@@ -26,6 +26,9 @@ pub struct AppState {
     /// The app's own models folder (downloads go here).
     pub models_dir: PathBuf,
     pub chats: ChatStore,
+    /// Generated images (served by the `rimg` scheme).
+    pub images_dir: PathBuf,
+    pub images: crate::images::ImageGen,
     /// Running generations / downloads by id, for stop buttons.
     pub cancels: Mutex<HashMap<u64, Arc<AtomicBool>>>,
     next_id: AtomicU64,
@@ -53,6 +56,8 @@ impl AppState {
             settings_path,
             models_dir: data_dir.join("models"),
             chats: ChatStore::new(data_dir.join("chats")),
+            images_dir: data_dir.join("images"),
+            images: crate::images::ImageGen::new(),
             cancels: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
             api: Mutex::new(None),

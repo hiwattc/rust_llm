@@ -5,11 +5,13 @@
 //! - `models`   : finding GGUF files (own folder, Ollama, LM Studio, HF cache) and downloads
 //! - `store`    : settings and conversations (JSON files)
 //! - `server`   : Ollama / OpenAI compatible HTTP API on 127.0.0.1
+//! - `images`   : image generation (stable-diffusion.cpp sidecar), presets, serving results
 //! - `preview`  : serving model-written HTML to the sandboxed preview pane
 //! - `commands` : Tauri commands for the UI
 
 mod commands;
 pub mod engine;
+pub mod images;
 pub mod models;
 pub mod preview;
 pub mod server;
@@ -39,6 +41,10 @@ pub fn run() {
         .manage(preview::Previews::default())
         .register_uri_scheme_protocol("preview", |ctx, req| {
             preview::respond(&ctx.app_handle().state::<preview::Previews>(), &req)
+        })
+        .register_uri_scheme_protocol("rimg", |ctx, req| {
+            let st = ctx.app_handle().state::<Arc<AppState>>();
+            images::respond(&st.images_dir, &req)
         })
         .setup(|app| {
             let config_dir = app.path().app_config_dir()?;
@@ -79,13 +85,22 @@ pub fn run() {
             commands::open_models_dir,
             commands::preview_put,
             commands::preview_open_browser,
+            commands::image_status,
+            commands::image_set_model,
+            commands::image_download,
+            commands::image_generate,
+            commands::image_unload,
+            commands::image_open,
+            commands::image_reveal,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
     app.run(|handle, event| {
         if let tauri::RunEvent::Exit = event {
             // Free GPU buffers before process exit (Metal asserts otherwise).
-            handle.state::<Arc<AppState>>().engine.shutdown_blocking();
+            let st = handle.state::<Arc<AppState>>();
+            st.images.kill_now();
+            st.engine.shutdown_blocking();
         }
     });
 }

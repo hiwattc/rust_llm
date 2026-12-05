@@ -16,13 +16,63 @@ interface Stats {
   finish: string;
   dropped_messages: number;
 }
+interface ImageMeta {
+  file: string;
+  prompt: string;
+  negative: string;
+  model: string;
+  width: number;
+  height: number;
+  steps: number;
+  cfg: number;
+  seed: number;
+  ms: number;
+}
 interface Msg {
   role: "user" | "assistant" | "system";
   content: string;
   thinking?: string;
   stats?: Stats;
   error?: string;
+  /// Generated image (assistant) / prompt for an image (user). Neither goes to the chat model.
+  image?: ImageMeta;
+  for_image?: boolean;
 }
+interface ImageSettings {
+  model: string | null;
+  width: number;
+  height: number;
+  steps: number;
+  cfg: number;
+  seed: number;
+  negative: string;
+}
+interface ImagePreset {
+  id: string;
+  name: string;
+  desc: string;
+  size_gb: number;
+  installed: boolean;
+  missing: string[];
+  width: number;
+  height: number;
+  steps: number;
+}
+interface ImageStatus {
+  presets: ImagePreset[];
+  model: string | null;
+  model_name: string | null;
+  engine: boolean;
+}
+type ImageEvent =
+  | { type: "loading" }
+  | { type: "progress"; step: number; steps: number }
+  | { type: "done"; image: ImageMeta }
+  | { type: "error"; message: string };
+type ImageDownloadEvent =
+  | { type: "progress"; file: string; index: number; count: number; received: number; total: number }
+  | { type: "done" }
+  | { type: "error"; message: string };
 interface Chat {
   id: string;
   title: string;
@@ -97,6 +147,7 @@ interface Settings {
   api_port: number;
   auto_load: boolean;
   last_model: string | null;
+  image: ImageSettings;
 }
 type StreamEvent =
   | { type: "text"; text: string; thinking: boolean }
@@ -128,12 +179,17 @@ const els = {
   previewBody: $("preview-body"),
   previewTitle: document.querySelector(".preview-title") as HTMLElement,
   previewWide: $("preview-wide"),
+  modeImage: $<HTMLButtonElement>("mode-image"),
 };
 
 let status: Status | null = null;
 let chats: ChatSummary[] = [];
 let chat: Chat = newChat();
-let generating: { id: number; index: number } | null = null;
+let generating: { id: number; index: number; image?: boolean } | null = null;
+/// Image generation progress of the running image job (shown in its message).
+let imageJob: { phase: "start" | "loading" | "run"; step: number; steps: number; started: number } | null = null;
+let imageStatus: ImageStatus | null = null;
+let imageMode = localStorage.getItem("imageMode") === "1";
 let loadProgress: { path: string; progress: number } | null = null;
 let modalRefresh: (() => void) | null = null;
 
@@ -211,7 +267,11 @@ function renderStatus() {
 }
 
 function updateComposer() {
-  const loaded = !!status?.engine.model;
+  const loaded = imageMode ? !!imageStatus?.model : !!status?.engine.model;
+  els.modeImage.classList.toggle("on", imageMode);
+  els.input.placeholder = imageMode
+    ? "만들 이미지를 설명하세요 (영어로 쓰면 더 정확합니다, Enter 생성)"
+    : "메시지를 입력하세요 (Enter 전송, Shift+Enter 줄바꿈)";
   if (generating) {
     els.send.textContent = "■";
     els.send.classList.add("stop");
@@ -223,8 +283,33 @@ function updateComposer() {
     els.send.title = "전송";
     els.send.disabled = !loaded || !els.input.value.trim();
   }
+  if (imageMode) {
+    els.hint.textContent = !imageStatus?.engine
+      ? "이미지 생성 엔진이 없습니다 (rustllm-imagegen)"
+      : imageStatus.model
+        ? `이미지 생성 모드 · ${imageStatus.model_name}${imageJob ? "" : " · 🖼 버튼으로 끄기"}`
+        : "이미지 생성 모델을 먼저 고르세요 (모델 창 → 이미지 생성 모델)";
+    return;
+  }
   els.hint.textContent = loaded ? "" : status?.engine.loading ? "모델을 불러오는 중입니다…" : "먼저 모델을 불러오세요 (상단 모델 선택 또는 .gguf 파일을 창에 끌어다 놓기)";
 }
+
+async function refreshImageStatus() {
+  try {
+    imageStatus = await invoke<ImageStatus>("image_status");
+  } catch (e) {
+    console.error(e);
+  }
+  updateComposer();
+}
+
+els.modeImage.addEventListener("click", () => {
+  imageMode = !imageMode;
+  localStorage.setItem("imageMode", imageMode ? "1" : "0");
+  updateComposer();
+  if (imageMode && imageStatus && !imageStatus.model) openModels();
+  els.input.focus();
+});
 
 async function loadModel(path: string) {
   loadProgress = { path, progress: 0 };
@@ -336,8 +421,9 @@ function renderMessages() {
 function messageEl(i: number): HTMLElement {
   const m = chat.messages[i];
   if (m.role === "user") {
-    const el = h(`<div class="msg user" data-i="${i}"><div class="bubble"></div></div>`);
+    const el = h(`<div class="msg user${m.for_image ? " for-image" : ""}" data-i="${i}"><div class="bubble"></div></div>`);
     el.querySelector(".bubble")!.textContent = m.content;
+    if (m.for_image) el.querySelector(".bubble")!.prepend(h(`<span class="bubble-tag">🖼 이미지</span>`));
     return el;
   }
   const el = h(
@@ -345,6 +431,7 @@ function messageEl(i: number): HTMLElement {
       `<details class="think hidden"><summary>생각 과정</summary><div class="think-body"></div></details>` +
       `<div class="content"></div>` +
       `<div class="msg-foot"><span class="stats"></span><div class="actions">` +
+      `<button class="copy img-act" data-act="img-open">크게 보기</button><button class="copy img-act" data-act="img-reveal">폴더에서 보기</button>` +
       `<button class="copy" data-act="copy">복사</button><button class="copy" data-act="regen">다시 생성</button>` +
       `</div></div></div>`,
   );
@@ -366,6 +453,13 @@ function updateMessageEl(el: HTMLElement, i: number) {
     else if (streaming && think.dataset.user !== "1") think.open = false;
   }
   const content = el.querySelector(".content") as HTMLElement;
+  const isImage = !!m.image || (streaming && generating?.image === true);
+  el.classList.toggle("image-msg", isImage);
+  el.querySelectorAll<HTMLElement>(".img-act").forEach((b) => b.classList.toggle("hidden", !m.image));
+  if (isImage) {
+    updateImageMessage(el, m, streaming);
+    return;
+  }
   let html = renderMarkdown(m.content);
   if (m.error) html += `<p class="error">⚠ ${escapeHtml(m.error)}</p>`;
   content.innerHTML = html;
@@ -376,6 +470,50 @@ function updateMessageEl(el: HTMLElement, i: number) {
   actions.classList.toggle("hidden", streaming);
   const isLast = i === chat.messages.length - 1;
   (actions.querySelector('[data-act="regen"]') as HTMLElement).classList.toggle("hidden", !isLast);
+}
+
+function rimgUrl(file: string): string {
+  return convertFileSrc(file, "rimg");
+}
+
+function imageStatsText(im: ImageMeta): string {
+  return [im.model, `${im.width}×${im.height}`, `${im.steps}단계`, `시드 ${im.seed}`, `${(im.ms / 1000).toFixed(1)}초`].join(" · ");
+}
+
+function updateImageMessage(el: HTMLElement, m: Msg, streaming: boolean) {
+  const content = el.querySelector(".content") as HTMLElement;
+  const stats = el.querySelector(".stats") as HTMLElement;
+  content.classList.remove("cursor");
+  if (m.image) {
+    const im = m.image;
+    // Shown at most 512px wide; the click opens the full image.
+    content.innerHTML = `<button class="gen-image" data-act="img-open" title="크게 보기"><img alt="" width="${im.width}" height="${im.height}"></button>`;
+    const img = content.querySelector("img")!;
+    img.src = rimgUrl(im.file);
+    img.alt = im.prompt;
+    img.dataset.act = "img-open";
+    img.addEventListener("error", () => (content.innerHTML = `<p class="error">⚠ 이미지 파일을 찾을 수 없습니다 (${escapeHtml(im.file)})</p>`), { once: true });
+    stats.textContent = imageStatsText(im);
+  } else if (streaming && imageJob) {
+    const j = imageJob;
+    const pct = j.phase === "run" && j.steps ? (j.step / j.steps) * 100 : 0;
+    const elapsed = ((Date.now() - j.started) / 1000).toFixed(0);
+    const label =
+      j.phase === "loading" ? "이미지 모델 불러오는 중…" : j.phase === "run" ? `그리는 중 · ${j.step}/${j.steps}단계` : "준비 중…";
+    content.innerHTML =
+      `<div class="gen-progress"><div class="gen-label"></div><div class="progress"><div style="width:${pct.toFixed(1)}%"></div></div></div>`;
+    (content.querySelector(".gen-label") as HTMLElement).textContent = `${label} · ${elapsed}초`;
+    stats.textContent = "";
+  } else {
+    content.innerHTML = !m.error ? "" : m.error === "취소했습니다" ? `<p class="muted">이미지 생성을 중지했습니다</p>` : `<p class="error">⚠ ${escapeHtml(m.error)}</p>`;
+    stats.textContent = "";
+  }
+  if (m.error && m.image) content.insertAdjacentHTML("beforeend", `<p class="error">⚠ ${escapeHtml(m.error)}</p>`);
+  const actions = el.querySelector(".actions") as HTMLElement;
+  actions.classList.toggle("hidden", streaming);
+  const isLast = Number(el.dataset.i) === chat.messages.length - 1;
+  (actions.querySelector('[data-act="regen"]') as HTMLElement).classList.toggle("hidden", !isLast);
+  (actions.querySelector('[data-act="copy"]') as HTMLElement).textContent = "프롬프트 복사";
 }
 
 let renderPending = false;
@@ -397,19 +535,77 @@ function scheduleStreamRender() {
 function history(upTo: number): { role: string; content: string }[] {
   return chat.messages
     .slice(0, upTo)
-    .filter((m) => m.content.trim() && !(m.error && !m.content))
+    .filter((m) => m.content.trim() && !(m.error && !m.content) && !m.image && !m.for_image)
     .map((m) => ({ role: m.role, content: m.content }));
 }
 
 async function send() {
   if (generating) return stopGeneration();
   const text = els.input.value.trim();
-  if (!text || !status?.engine.model) return;
+  if (!text) return;
+  if (imageMode ? !imageStatus?.model : !status?.engine.model) return;
   els.input.value = "";
   autosize();
-  if (chat.messages.length === 0) chat.title = text.replace(/\s+/g, " ").slice(0, 40);
-  chat.messages.push({ role: "user", content: text });
-  await reply();
+  if (chat.messages.length === 0) chat.title = (imageMode ? "🖼 " : "") + text.replace(/\s+/g, " ").slice(0, 40);
+  if (imageMode) {
+    chat.messages.push({ role: "user", content: text, for_image: true });
+    await imageReply();
+  } else {
+    chat.messages.push({ role: "user", content: text });
+    await reply();
+  }
+}
+
+/// Generates an image for the user message just before the new assistant message.
+async function imageReply() {
+  const prompt = chat.messages[chat.messages.length - 1].content;
+  chat.messages.push({ role: "assistant", content: "" });
+  const index = chat.messages.length - 1;
+  const m = chat.messages[index];
+  const chatId = chat.id;
+  imageJob = { phase: "start", step: 0, steps: 0, started: Date.now() };
+  generating = { id: -1, index, image: true };
+  renderMessages();
+  updateComposer();
+  const ticker = window.setInterval(scheduleStreamRender, 1000);
+  let finished = false;
+  const finish = () => {
+    finished = true;
+    clearInterval(ticker);
+    imageJob = null;
+    generating = null;
+    if (chat.id !== chatId) return;
+    const el = els.messages.querySelector(`.msg[data-i="${index}"]`) as HTMLElement | null;
+    if (el) updateMessageEl(el, index);
+    updateComposer();
+    saveChat();
+  };
+  const ch = new Channel<ImageEvent>();
+  ch.onmessage = (ev) => {
+    if (ev.type === "loading") {
+      if (imageJob) imageJob.phase = "loading";
+    } else if (ev.type === "progress") {
+      if (imageJob) Object.assign(imageJob, { phase: "run", step: ev.step, steps: ev.steps });
+    } else {
+      if (ev.type === "done") {
+        m.image = ev.image;
+        // Scroll so the finished image is visible.
+        requestAnimationFrame(() => (els.messages.scrollTop = els.messages.scrollHeight));
+      } else m.error = ev.message;
+      finish();
+      return;
+    }
+    scheduleStreamRender();
+  };
+  const s = await invoke<Settings>("settings_get");
+  const req = { prompt, negative: s.image.negative, width: s.image.width, height: s.image.height, steps: s.image.steps, cfg: s.image.cfg, seed: s.image.seed };
+  try {
+    const id = await invoke<number>("image_generate", { req, onEvent: ch });
+    if (!finished && generating) generating.id = id;
+  } catch (e) {
+    m.error = errText(e);
+    finish();
+  }
 }
 
 async function reply() {
@@ -453,7 +649,10 @@ async function reply() {
 }
 
 function stopGeneration() {
-  if (generating) invoke("chat_stop", { id: generating.id });
+  if (!generating) return;
+  if (generating.image) {
+    if (generating.id >= 0) invoke("cancel", { id: generating.id });
+  } else invoke("chat_stop", { id: generating.id });
 }
 
 // Clicks inside messages: code copy, links, message actions.
@@ -482,13 +681,26 @@ els.messages.addEventListener("click", async (ev) => {
   const msgEl = t.closest(".msg") as HTMLElement | null;
   if (!act || !msgEl) return;
   const i = Number(msgEl.dataset.i);
+  const m = chat.messages[i];
   if (act === "copy") {
-    await navigator.clipboard.writeText(chat.messages[i].content);
+    const label = t.textContent;
+    await navigator.clipboard.writeText(m.image ? m.image.prompt : m.content);
     t.textContent = "복사됨";
-    setTimeout(() => (t.textContent = "복사"), 1200);
-  } else if (act === "regen" && !generating && status?.engine.model) {
-    chat.messages.splice(i);
-    await reply();
+    setTimeout(() => (t.textContent = label), 1200);
+  } else if (act === "img-open" && m.image) {
+    invoke("image_open", { file: m.image.file }).catch((e) => toast(errText(e), true));
+  } else if (act === "img-reveal" && m.image) {
+    invoke("image_reveal", { file: m.image.file }).catch((e) => toast(errText(e), true));
+  } else if (act === "regen" && !generating) {
+    const forImage = chat.messages[i - 1]?.for_image;
+    if (forImage) {
+      if (!imageStatus?.model) return toast("이미지 생성 모델을 먼저 고르세요", true);
+      chat.messages.splice(i);
+      await imageReply();
+    } else if (status?.engine.model) {
+      chat.messages.splice(i);
+      await reply();
+    }
   }
 });
 els.messages.addEventListener(
@@ -663,6 +875,8 @@ async function openModels() {
     updateDl();
     body.appendChild(dl);
 
+    body.appendChild(await imageModelsSection(render));
+
     // Lists by source
     if (list.length === 0) {
       body.appendChild(h(`<div class="section-title">모델</div>`));
@@ -711,6 +925,103 @@ async function openModels() {
   modalRefresh = render;
   showModal("모델", body, foot);
   await render();
+}
+
+// Image generation models (presets downloaded into models/image, or a single-file checkpoint).
+let imageDownload: { id: number; preset: string; text: string; pct: number } | null = null;
+
+async function imageModelsSection(rerender: () => void): Promise<HTMLElement> {
+  await refreshImageStatus();
+  const box = h(`<div><div class="section-title">이미지 생성 모델</div></div>`);
+  const st = imageStatus;
+  if (!st) return box;
+  if (!st.engine) {
+    box.appendChild(h(`<p class="muted">이미지 생성 엔진(rustllm-imagegen)이 이 설치본에 없습니다.</p>`));
+    return box;
+  }
+  const custom = st.model && !st.presets.some((p) => p.id === st.model);
+  for (const p of st.presets) {
+    const isCur = st.model === p.id;
+    const row = h(
+      `<div class="model-row img-preset${isCur ? " current" : ""}"><div class="name"><div class="pname"></div><div class="muted pdesc"></div></div>` +
+        `<span class="size">${p.size_gb.toFixed(1)} GB</span><button class="btn small"></button></div>`,
+    );
+    row.querySelector(".pname")!.textContent = p.name;
+    row.querySelector(".pdesc")!.textContent = p.desc;
+    const btn = row.querySelector("button") as HTMLButtonElement;
+    if (imageDownload?.preset === p.id) {
+      btn.textContent = "취소";
+      btn.addEventListener("click", () => imageDownload && invoke("cancel", { id: imageDownload.id }));
+      const prog = h(`<div class="row img-dl"><div class="progress"><div></div></div><span class="muted"></span></div>`);
+      (prog.querySelector(".progress > div") as HTMLElement).style.width = imageDownload.pct.toFixed(1) + "%";
+      prog.querySelector("span")!.textContent = imageDownload.text;
+      row.querySelector(".name")!.appendChild(prog);
+    } else if (!p.installed) {
+      btn.textContent = "받기";
+      btn.disabled = !!imageDownload;
+      btn.addEventListener("click", () => startImageDownload(p.id, rerender));
+    } else if (isCur) {
+      btn.textContent = "사용 중";
+      btn.disabled = true;
+    } else {
+      btn.textContent = "사용";
+      btn.addEventListener("click", async () => {
+        await invoke("image_set_model", { model: p.id });
+        rerender();
+      });
+    }
+    box.appendChild(row);
+  }
+  const tools = h(
+    `<div class="row" style="margin-top:6px"><button class="btn small ghost" data-a="ckpt">체크포인트 파일 사용…</button>` +
+      `<button class="btn small ghost" data-a="img-unload">이미지 모델 메모리에서 내리기</button><span class="muted cur"></span></div>`,
+  );
+  if (custom) tools.querySelector(".cur")!.textContent = `사용 중: ${st.model_name}`;
+  tools.querySelector('[data-a="ckpt"]')!.addEventListener("click", async () => {
+    const f = await openDialog({ multiple: false, filters: [{ name: "Stable Diffusion", extensions: ["safetensors", "gguf", "ckpt"] }] });
+    if (typeof f !== "string") return;
+    await invoke("image_set_model", { model: f });
+    rerender();
+  });
+  tools.querySelector('[data-a="img-unload"]')!.addEventListener("click", async () => {
+    await invoke("image_unload");
+    toast("이미지 모델을 메모리에서 내렸습니다");
+  });
+  tools.title = "SD 1.x / 2.x / SDXL 단일 파일 체크포인트(.safetensors, .gguf)";
+  box.appendChild(tools);
+  return box;
+}
+
+async function startImageDownload(preset: string, rerender: () => void) {
+  if (imageDownload) return;
+  const ch = new Channel<ImageDownloadEvent>();
+  ch.onmessage = (ev) => {
+    if (!imageDownload) return;
+    if (ev.type === "progress") {
+      const pct = ev.total ? (ev.received / ev.total) * 100 : 0;
+      imageDownload.pct = pct;
+      imageDownload.text = `${ev.count > 1 ? `파일 ${ev.index + 1}/${ev.count} · ` : ""}${ev.file} · ${fmtSize(ev.received)}${ev.total ? ` / ${fmtSize(ev.total)}` : ""}`;
+      const row = document.querySelector(".img-dl");
+      if (row) {
+        (row.querySelector(".progress > div") as HTMLElement).style.width = pct.toFixed(1) + "%";
+        row.querySelector("span")!.textContent = imageDownload.text;
+      }
+      return;
+    }
+    imageDownload = null;
+    if (ev.type === "done") {
+      toast("이미지 모델 받기 완료");
+      invoke("image_set_model", { model: preset }).then(() => refreshImageStatus());
+    } else toast(ev.message, true);
+    if (modalRefresh === rerender) rerender();
+  };
+  try {
+    const id = await invoke<number>("image_download", { preset, onEvent: ch });
+    imageDownload = { id, preset, text: "시작하는 중…", pct: 0 };
+    rerender();
+  } catch (e) {
+    toast(errText(e), true);
+  }
 }
 
 const INCOMPATIBLE_MSG =
@@ -772,6 +1083,14 @@ async function openSettings() {
       `<label class="check"><input type="checkbox" id="s-fa"> Flash Attention (빠르고 메모리 절약)</label>` +
       `<label class="check"><input type="checkbox" id="s-kv"> KV 캐시 8비트 양자화 (긴 컨텍스트 메모리 절반)</label>` +
       `<label class="check"><input type="checkbox" id="s-auto"> 시작할 때 마지막 모델 자동 로드</label>` +
+      `<div class="section-title">이미지 생성 <span class="muted" style="text-transform:none;letter-spacing:0">— 0 = 모델 기본값</span></div><div class="grid">` +
+      num("s-iw", "너비", s.image.width, "64", "64의 배수") +
+      num("s-ih", "높이", s.image.height, "64") +
+      num("s-isteps", "단계", s.image.steps, "1", "많을수록 느리고 정교") +
+      num("s-icfg", "CFG", s.image.cfg, "0.5", "터보 모델은 1") +
+      num("s-iseed", "시드", s.image.seed, "1", "-1 = 매번 무작위") +
+      `</div>` +
+      `<div class="field"><label for="s-ineg">네거티브 프롬프트 (CFG가 1보다 클 때만 적용)</label><input type="text" id="s-ineg" placeholder="예: blurry, low quality, text"></div>` +
       `<div class="section-title">로컬 API 서버</div>` +
       `<label class="check"><input type="checkbox" id="s-api"> Ollama / OpenAI 호환 API 켜기 (127.0.0.1 전용)</label>` +
       `<div class="row"><div class="field" style="width:140px"><label for="s-port">포트</label><input type="number" id="s-port" value="${s.api_port}"></div>` +
@@ -780,6 +1099,7 @@ async function openSettings() {
       `</div>`,
   );
   (body.querySelector("#s-system") as HTMLTextAreaElement).value = s.system_prompt;
+  (body.querySelector("#s-ineg") as HTMLInputElement).value = s.image.negative;
   (body.querySelector("#s-fa") as HTMLInputElement).checked = l.flash_attn;
   (body.querySelector("#s-kv") as HTMLInputElement).checked = l.kv_q8;
   (body.querySelector("#s-auto") as HTMLInputElement).checked = s.auto_load;
@@ -814,6 +1134,7 @@ async function openSettings() {
     const set = (id: string, v: number) => ((body.querySelector(id) as HTMLInputElement).value = String(v));
     set("#s-temp", 0.7); set("#s-topp", 0.9); set("#s-topk", 40); set("#s-minp", 0.05); set("#s-rep", 1); set("#s-max", 0);
     set("#s-ctx", 0); set("#s-gpu", -1); set("#s-thr", 0);
+    set("#s-iw", 0); set("#s-ih", 0); set("#s-isteps", 0); set("#s-icfg", 0); set("#s-iseed", -1);
     (body.querySelector("#s-fa") as HTMLInputElement).checked = true;
     (body.querySelector("#s-kv") as HTMLInputElement).checked = false;
   });
@@ -827,6 +1148,15 @@ async function openSettings() {
       generation: { ...g, temperature: v("#s-temp"), top_p: v("#s-topp"), top_k: Math.round(v("#s-topk")), min_p: v("#s-minp"), repeat_penalty: v("#s-rep"), max_tokens: Math.max(0, Math.round(v("#s-max"))) },
       load: { n_ctx: Math.max(0, Math.round(v("#s-ctx"))), n_gpu_layers: Math.round(v("#s-gpu")), n_threads: Math.max(0, Math.round(v("#s-thr"))), flash_attn: c("#s-fa"), kv_q8: c("#s-kv") },
       auto_load: c("#s-auto"),
+      image: {
+        ...s.image,
+        width: Math.max(0, Math.round(v("#s-iw"))),
+        height: Math.max(0, Math.round(v("#s-ih"))),
+        steps: Math.max(0, Math.round(v("#s-isteps"))),
+        cfg: Math.max(0, v("#s-icfg")),
+        seed: Math.round(v("#s-iseed")),
+        negative: (body.querySelector("#s-ineg") as HTMLInputElement).value,
+      },
       api_enabled: c("#s-api"),
       api_port: port(),
     };
@@ -894,7 +1224,7 @@ getCurrentWebview().onDragDropEvent((ev) => {
 });
 
 (async () => {
-  await refreshStatus();
+  await Promise.all([refreshStatus(), refreshImageStatus()]);
   await refreshChats();
   renderMessages();
   els.input.focus();

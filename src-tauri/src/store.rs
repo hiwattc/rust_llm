@@ -20,6 +20,28 @@ pub struct Settings {
     /// Load the last used model at start-up.
     pub auto_load: bool,
     pub last_model: Option<PathBuf>,
+    pub image: ImageSettings,
+}
+
+/// Image generation. 0 values mean the model's default.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ImageSettings {
+    /// Preset id (`images::PRESETS`) or a path to a single-file checkpoint.
+    pub model: Option<String>,
+    pub width: u32,
+    pub height: u32,
+    pub steps: u32,
+    pub cfg: f32,
+    /// Negative = random.
+    pub seed: i64,
+    pub negative: String,
+}
+
+impl Default for ImageSettings {
+    fn default() -> Self {
+        Self { model: None, width: 0, height: 0, steps: 0, cfg: 0.0, seed: -1, negative: String::new() }
+    }
 }
 
 impl Default for Settings {
@@ -33,6 +55,7 @@ impl Default for Settings {
             api_port: 11435,
             auto_load: true,
             last_model: None,
+            image: ImageSettings::default(),
         }
     }
 }
@@ -58,6 +81,9 @@ pub struct StoredMessage {
     pub thinking: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stats: Option<serde_json::Value>,
+    /// Other fields the UI stores (e.g. `image` for generated images), kept as they are.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -159,7 +185,7 @@ mod tests {
             created: 1,
             updated: 2,
             model: None,
-            messages: vec![StoredMessage { role: "user".into(), content: "hi".into(), thinking: None, stats: None }],
+            messages: vec![StoredMessage { role: "user".into(), content: "hi".into(), thinking: None, stats: None, extra: Default::default() }],
         };
         store.save(&chat).unwrap();
         assert_eq!(store.get("abc-1").unwrap().messages.len(), 1);

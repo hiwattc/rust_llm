@@ -9,6 +9,7 @@ use tauri::State;
 use tauri::ipc::Channel;
 
 use crate::engine::{EngineStatus, GenEvent, GenStats, ModelInfo};
+use crate::images::{self, GenRequest, ImageEvent, ImageMeta};
 use crate::models::{self, DownloadProgress, ModelEntry};
 use crate::state::AppState;
 use crate::store::{Chat, ChatSummary, Settings};
@@ -138,6 +139,16 @@ pub fn chat_save(st: St<'_>, chat: Chat) -> Result<(), String> {
 
 #[tauri::command]
 pub fn chat_delete(st: St<'_>, id: String) -> Result<(), String> {
+    // Generated images belong to their chat.
+    if let Ok(chat) = st.chats.get(&id) {
+        for m in &chat.messages {
+            if let Some(f) = m.extra.get("image").and_then(|i| i["file"].as_str())
+                && images::valid_image_name(f)
+            {
+                let _ = std::fs::remove_file(st.images_dir.join(f));
+            }
+        }
+    }
     st.chats.delete(&id)
 }
 
@@ -239,4 +250,174 @@ pub fn preview_open_browser(
     let file = dir.join(format!("preview-{id}.html"));
     std::fs::write(&file, html).map_err(|e| format!("임시 파일을 쓰지 못했습니다: {e}"))?;
     tauri_plugin_opener::open_path(&file, None::<&str>).map_err(|e| e.to_string())
+}
+
+// ---------- image generation ----------
+
+#[derive(Serialize)]
+pub struct ImageStatus {
+    presets: Vec<images::PresetInfo>,
+    /// Selected model (preset id or checkpoint path) and its display name.
+    model: Option<String>,
+    model_name: Option<String>,
+    /// The sidecar executable is present.
+    engine: bool,
+}
+
+#[tauri::command]
+pub fn image_status(st: St<'_>) -> ImageStatus {
+    let model = st.settings().image.model;
+    ImageStatus {
+        presets: images::preset_infos(&st.models_dir),
+        model_name: model.as_deref().map(images::model_name),
+        model,
+        engine: images::sidecar_path().is_some(),
+    }
+}
+
+#[tauri::command]
+pub async fn image_set_model(st: St<'_>, model: Option<String>) -> Result<(), String> {
+    let before = st.settings().image.model;
+    st.update_settings(|s| s.image.model = model.clone())?;
+    if before != model {
+        st.images.unload().await;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Serialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum ImageDownloadEvent {
+    Progress { file: String, index: usize, count: usize, received: u64, total: u64 },
+    Done,
+    Error { message: String },
+}
+
+/// Downloads the missing files of a preset into `models/image/`, one after another.
+#[tauri::command]
+pub fn image_download(st: St<'_>, preset: String, on_event: Channel<ImageDownloadEvent>) -> Result<u64, String> {
+    let p = images::preset(&preset).ok_or("알 수 없는 이미지 모델입니다")?;
+    let id = st.new_id();
+    let cancel = Arc::new(AtomicBool::new(false));
+    st.register_cancel(id, cancel.clone());
+    let st2 = st.inner().clone();
+    tauri::async_runtime::spawn(async move {
+        let dir = images::image_models_dir(&st2.models_dir);
+        let todo: Vec<&str> = p.files.iter().map(|(_, u)| *u).filter(|u| !dir.join(images::file_name(u)).is_file()).collect();
+        let count = todo.len();
+        let mut result = Ok(());
+        for (index, url) in todo.into_iter().enumerate() {
+            let file = images::file_name(url).to_string();
+            let ch = on_event.clone();
+            let f2 = file.clone();
+            let mut progress = move |d: DownloadProgress| {
+                let _ = ch.send(ImageDownloadEvent::Progress {
+                    file: f2.clone(),
+                    index,
+                    count,
+                    received: d.received,
+                    total: d.total,
+                });
+            };
+            if let Err(e) = models::download_to(url, &dir, &file, cancel.clone(), &mut progress).await {
+                result = Err(e);
+                break;
+            }
+        }
+        st2.finish(id);
+        let _ = on_event.send(match result {
+            Ok(()) => ImageDownloadEvent::Done,
+            Err(message) => ImageDownloadEvent::Error { message },
+        });
+    });
+    Ok(id)
+}
+
+/// Generates one image with the selected image model. Stop with `cancel(id)`.
+#[tauri::command]
+pub fn image_generate(st: St<'_>, req: GenRequest, on_event: Channel<ImageEvent>) -> Result<u64, String> {
+    let settings = st.settings().image;
+    let model = settings.model.ok_or("이미지 모델이 선택되지 않았습니다. 모델 창의 '이미지 생성 모델'에서 고르세요.")?;
+    let spec = images::load_spec(&model, &st.models_dir)?;
+    if req.prompt.trim().is_empty() {
+        return Err("만들 이미지를 설명해 주세요".into());
+    }
+    std::fs::create_dir_all(&st.images_dir).map_err(|e| format!("이미지 폴더를 만들 수 없습니다: {e}"))?;
+    let id = st.new_id();
+    let cancel = Arc::new(AtomicBool::new(false));
+    st.register_cancel(id, cancel.clone());
+    let st2 = st.inner().clone();
+    tauri::async_runtime::spawn(async move {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
+        let file = format!("{stamp}-{id}.png");
+        let out = st2.images_dir.join(&file);
+        let ch = on_event.clone();
+        let res = st2.images.generate(&spec, &req, &out, &cancel, move |ev| {
+            let _ = ch.send(ev);
+        });
+        let res = res.await;
+        st2.finish(id);
+        let _ = on_event.send(match res {
+            Ok((seed, ms)) => {
+                let d = &spec.defaults;
+                let pick = |v: u32, def: u32| if v == 0 { def } else { v };
+                // Actual size from the file (the sidecar rounds to multiples of 64).
+                let (width, height) = png_size(&out).unwrap_or((pick(req.width, d.width), pick(req.height, d.height)));
+                ImageEvent::Done {
+                    image: ImageMeta {
+                        file,
+                        prompt: req.prompt,
+                        negative: req.negative,
+                        model: images::model_name(&model),
+                        width,
+                        height,
+                        steps: pick(req.steps, d.steps),
+                        cfg: if req.cfg > 0.0 { req.cfg } else { d.cfg },
+                        seed,
+                        ms,
+                    },
+                }
+            }
+            Err(message) => ImageEvent::Error { message },
+        });
+    });
+    Ok(id)
+}
+
+fn png_size(path: &std::path::Path) -> Option<(u32, u32)> {
+    let mut head = [0u8; 24];
+    use std::io::Read;
+    std::fs::File::open(path).ok()?.read_exact(&mut head).ok()?;
+    (&head[..8] == b"\x89PNG\r\n\x1a\n").then(|| {
+        (u32::from_be_bytes(head[16..20].try_into().unwrap()), u32::from_be_bytes(head[20..24].try_into().unwrap()))
+    })
+}
+
+/// Frees the image model's memory.
+#[tauri::command]
+pub async fn image_unload(st: St<'_>) -> Result<(), String> {
+    st.images.unload().await;
+    Ok(())
+}
+
+fn image_path(st: &AppState, file: &str) -> Result<PathBuf, String> {
+    if !images::valid_image_name(file) {
+        return Err("잘못된 이미지 이름입니다".into());
+    }
+    let p = st.images_dir.join(file);
+    if p.is_file() { Ok(p) } else { Err("이미지 파일이 없습니다".into()) }
+}
+
+/// Opens a generated image in the default viewer.
+#[tauri::command]
+pub fn image_open(st: St<'_>, file: String) -> Result<(), String> {
+    let p = image_path(&st, &file)?;
+    tauri_plugin_opener::open_path(&p, None::<&str>).map_err(|e| e.to_string())
+}
+
+/// Shows a generated image in Finder / Explorer.
+#[tauri::command]
+pub fn image_reveal(st: St<'_>, file: String) -> Result<(), String> {
+    let p = image_path(&st, &file)?;
+    tauri_plugin_opener::reveal_item_in_dir(&p).map_err(|e| e.to_string())
 }

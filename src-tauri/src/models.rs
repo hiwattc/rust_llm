@@ -24,6 +24,9 @@ pub struct ModelEntry {
 pub fn scan(app_models: &Path, extra_dirs: &[PathBuf]) -> Vec<ModelEntry> {
     let mut out = Vec::new();
     scan_dir(app_models, "local", 4, &mut out);
+    // Image model files (`models/image/`) are not chat models.
+    let image_dir = crate::images::image_models_dir(app_models);
+    out.retain(|m| !m.path.starts_with(&image_dir));
     for d in extra_dirs {
         scan_dir(d, "local", 4, &mut out);
     }
@@ -190,9 +193,6 @@ pub async fn download(
     cancel: Arc<AtomicBool>,
     mut progress: impl FnMut(DownloadProgress),
 ) -> Result<PathBuf, String> {
-    use futures_util::StreamExt;
-    use tokio::io::AsyncWriteExt;
-
     let file_name = url
         .split(['?', '#'])
         .next()
@@ -203,11 +203,25 @@ pub async fn download(
     if !file_name.to_ascii_lowercase().ends_with(".gguf") {
         return Err("GGUF 파일(.gguf) 주소만 받을 수 있습니다".into());
     }
-    tokio::fs::create_dir_all(dest_dir).await.map_err(|e| format!("폴더를 만들 수 없습니다: {e}"))?;
-    let dest = dest_dir.join(&file_name);
-    if dest.exists() {
+    if dest_dir.join(&file_name).exists() {
         return Err(format!("이미 있는 파일입니다: {file_name}"));
     }
+    download_to(url, dest_dir, &file_name, cancel, &mut progress).await
+}
+
+/// Downloads `url` to `dest_dir/file_name` (via `.part`, resuming).
+pub async fn download_to(
+    url: &str,
+    dest_dir: &Path,
+    file_name: &str,
+    cancel: Arc<AtomicBool>,
+    progress: &mut impl FnMut(DownloadProgress),
+) -> Result<PathBuf, String> {
+    use futures_util::StreamExt;
+    use tokio::io::AsyncWriteExt;
+
+    tokio::fs::create_dir_all(dest_dir).await.map_err(|e| format!("폴더를 만들 수 없습니다: {e}"))?;
+    let dest = dest_dir.join(file_name);
     let part = dest_dir.join(format!("{file_name}.part"));
     let have = tokio::fs::metadata(&part).await.map(|m| m.len()).unwrap_or(0);
 
