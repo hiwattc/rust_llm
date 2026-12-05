@@ -1,0 +1,61 @@
+[package]
+name = "rust-llm"
+version = "0.1.0"
+description = "Lightweight local LLM runner and chat (llama.cpp engine)"
+edition = "2024"
+
+[lib]
+name = "rust_llm_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "rust-llm"
+path = "src/main.rs"
+
+[features]
+default = []
+# Windows/Linux GPU backends (opt-in, need the vendor SDK at build time).
+vulkan = ["llama-cpp-2/vulkan"]
+cuda = ["llama-cpp-2/cuda"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+# llama.cpp is compiled in statically. No OpenMP (llama.cpp's own thread pool is used).
+# `common` only for fit_params (fit the model into free VRAM, e.g. 8 GB cards).
+llama-cpp-2 = { version = "0.1.161", default-features = false, features = ["common"] }
+llama-cpp-sys-2 = { version = "0.1.161", default-features = false }
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net", "time", "fs", "io-util"] }
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+encoding_rs = "0.8"
+# The model's own Jinja chat template (tokenizer.chat_template in the GGUF).
+minijinja = { version = "3", features = ["json", "loop_controls", "serde", "preserve_order"] }
+minijinja-contrib = { version = "3", features = ["pycompat"] }
+dirs = "6"
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+# Local HTTP API (Ollama / OpenAI compatible)
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+tokio-stream = "0.1"
+# Model download (HTTPS, rustls with ring: no OpenSSL on Windows)
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "http2"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+llama-cpp-2 = { version = "0.1.161", default-features = false, features = ["metal"] }
+
+[profile.dev.package.llama-cpp-sys-2]
+opt-level = 3
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+panic = "abort"
+strip = true

@@ -1,0 +1,83 @@
+//! RustLLM: a lightweight local LLM runner with a chat UI.
+//!
+//! - `engine`   : llama.cpp inference on a dedicated thread (load, stream, KV-cache reuse)
+//! - `template` : chat prompt rendering from the model's own Jinja template
+//! - `models`   : finding GGUF files (own folder, Ollama, LM Studio, HF cache) and downloads
+//! - `store`    : settings and conversations (JSON files)
+//! - `server`   : Ollama / OpenAI compatible HTTP API on 127.0.0.1
+//! - `commands` : Tauri commands for the UI
+
+mod commands;
+pub mod engine;
+pub mod models;
+pub mod server;
+pub mod state;
+pub mod store;
+pub mod template;
+
+use std::sync::Arc;
+
+use tauri::Manager;
+
+use crate::engine::Engine;
+use crate::state::AppState;
+
+fn init_logging() {
+    use tracing_subscriber::EnvFilter;
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    init_logging();
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .setup(|app| {
+            let config_dir = app.path().app_config_dir()?;
+            let data_dir = app.path().app_data_dir()?;
+            std::fs::create_dir_all(&config_dir)?;
+            std::fs::create_dir_all(data_dir.join("models"))?;
+            let state = Arc::new(AppState::new(app.handle().clone(), Engine::spawn(), config_dir, data_dir));
+            app.manage(state.clone());
+            let settings = state.settings();
+            tauri::async_runtime::spawn(async move {
+                if let Err(e) = commands::apply_api(state.clone(), &settings).await {
+                    tracing::warn!("{e}");
+                }
+                if settings.auto_load
+                    && let Some(path) = settings.last_model.filter(|p| p.is_file())
+                    && let Err(e) = state.ensure_loaded(path).await
+                {
+                    tracing::warn!("auto load failed: {e}");
+                }
+            });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::status,
+            commands::models_list,
+            commands::model_load,
+            commands::model_unload,
+            commands::chat_send,
+            commands::chat_stop,
+            commands::chats_list,
+            commands::chat_get,
+            commands::chat_save,
+            commands::chat_delete,
+            commands::settings_get,
+            commands::settings_set,
+            commands::download_start,
+            commands::cancel,
+            commands::open_models_dir,
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application");
+    app.run(|handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            // Free GPU buffers before process exit (Metal asserts otherwise).
+            handle.state::<Arc<AppState>>().engine.shutdown_blocking();
+        }
+    });
+}

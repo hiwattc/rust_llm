@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>RustLLM</title>
+    <link rel="stylesheet" href="/src/styles.css" />
+  </head>
+  <body>
+    <div id="app">
+      <aside id="sidebar">
+        <div class="brand">RustLLM</div>
+        <button id="new-chat" class="btn wide" title="새 대화 (Ctrl/⌘+N)">＋ 새 대화</button>
+        <div id="chat-list" class="chat-list"></div>
+        <div class="side-foot">
+          <button id="open-models" class="btn ghost wide">모델</button>
+          <button id="open-settings" class="btn ghost wide">설정</button>
+        </div>
+      </aside>
+      <main id="main">
+        <header id="topbar">
+          <button id="model-button" class="model-button" title="모델 선택">
+            <span id="model-dot" class="dot"></span>
+            <span id="model-name">모델 없음</span>
+            <span class="caret">▾</span>
+          </button>
+          <div id="model-meta" class="meta"></div>
+          <div class="spacer"></div>
+          <label class="toggle" title="추론(생각) 모드를 지원하는 모델에서 생각 과정을 켜고 끕니다">
+            <input type="checkbox" id="think-toggle" checked />
+            <span>생각</span>
+          </label>
+          <span id="api-badge" class="badge hidden"></span>
+        </header>
+        <section id="messages" class="messages"></section>
+        <footer id="composer">
+          <div class="composer-box">
+            <textarea id="input" rows="1" placeholder="메시지를 입력하세요 (Enter 전송, Shift+Enter 줄바꿈)"></textarea>
+            <button id="send" class="send" title="전송">↑</button>
+          </div>
+          <div id="hint" class="hint"></div>
+        </footer>
+      </main>
+    </div>
+
+    <div id="overlay" class="overlay hidden">
+      <div id="modal" class="modal"></div>
+    </div>
+    <div id="toast" class="toast hidden"></div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

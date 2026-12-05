@@ -1,0 +1,6 @@
+# Windows/Linux x86-64: build llama.cpp with AVX2/FMA/F16C (x86-64-v3, any CPU since ~2015).
+# Without this llama.cpp is compiled for baseline SSE2 and CPU inference is several times slower.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-cpu=x86-64-v3"]
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "target-cpu=x86-64-v3"]

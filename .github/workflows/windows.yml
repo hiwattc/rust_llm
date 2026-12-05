@@ -1,0 +1,107 @@
+# Windows 설치 파일 빌드: vulkan (모든 GPU) / cuda (NVIDIA RTX 30·40·50)
+# Actions 탭에서 수동 실행하거나 v* 태그를 올리면 실행된다. 결과는 실행 페이지의 Artifacts.
+name: windows
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+jobs:
+  build:
+    name: windows-${{ matrix.backend }}
+    runs-on: windows-2022
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [vulkan, cuda]
+    env:
+      # 짧은 경로: llama.cpp(특히 CUDA/Vulkan) 빌드가 Windows 경로 길이 제한에 걸리지 않게
+      CARGO_TARGET_DIR: C:\t
+      VULKAN_VERSION: 1.4.313.2
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Vulkan SDK
+        if: matrix.backend == 'vulkan'
+        shell: pwsh
+        run: |
+          curl.exe -sSfL -o "$env:RUNNER_TEMP\vk.exe" "https://sdk.lunarg.com/sdk/download/$env:VULKAN_VERSION/windows/vulkansdk-windows-X64-$env:VULKAN_VERSION.exe"
+          & "$env:RUNNER_TEMP\vk.exe" --accept-licenses --default-answer --confirm-command install | Out-Null
+          Add-Content $env:GITHUB_ENV "VULKAN_SDK=C:\VulkanSDK\$env:VULKAN_VERSION"
+          Add-Content $env:GITHUB_PATH "C:\VulkanSDK\$env:VULKAN_VERSION\Bin"
+
+      - name: Install CUDA Toolkit
+        if: matrix.backend == 'cuda'
+        uses: Jimver/cuda-toolkit@v0.2.36
+        with:
+          # 12.8: RTX 50(Blackwell)을 지원하는 첫 버전 → 필요한 드라이버 버전이 가장 낮음
+          cuda: "12.8.1"
+          method: network
+          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "thrust", "visual_studio_integration"]'
+
+      - name: Build installer
+        shell: pwsh
+        run: .\scripts\build-windows.ps1 -Backend ${{ matrix.backend }}
+
+      # ── 검증 ────────────────────────────────────────────────────────────
+      - name: Install silently and check DLL dependencies
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem dist-win -Filter *-setup.exe | Select-Object -First 1
+          "{0}: {1:N0} MB" -f $setup.Name, ($setup.Length / 1MB)
+          Start-Process $setup.FullName -ArgumentList "/S" -Wait
+          $dir = Join-Path $env:LOCALAPPDATA "RustLLM"
+          Get-ChildItem $dir | Format-Table Name, Length
+          $exe = Get-ChildItem $dir -Filter *.exe | Where-Object Name -notmatch "uninstall" | Select-Object -First 1
+          Add-Content $env:GITHUB_ENV "APP_EXE=$($exe.FullName)"
+          $dumpbin = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -find "VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -First 1
+          $deps = & $dumpbin /dependents $exe.FullName | Where-Object { $_ -match "^\s+\S+\.dll\s*$" } | ForEach-Object { $_.Trim() }
+          "imports: $($deps -join ', ')"
+          # 드라이버가 주는 DLL은 제외하고, 나머지는 Windows 시스템에 있거나 설치 폴더에 있어야 함
+          $driver = @("nvcuda.dll")
+          $missing = $deps | Where-Object {
+            $_ -notin $driver -and -not (Test-Path (Join-Path $dir $_)) -and -not (Test-Path (Join-Path "$env:WINDIR\System32" $_)) -and $_ -notmatch "^api-ms-"
+          }
+          if ($missing) { throw "설치 폴더에 없는 DLL: $($missing -join ', ')" }
+          # 깨끗한 PC에는 없는 런타임은 반드시 동봉되어 있어야 함
+          $mustShip = @("msvcp140.dll", "vcruntime140.dll")
+          if ("${{ matrix.backend }}" -eq "cuda") { $mustShip += @("cublas64_12.dll", "cublasLt64_12.dll", "cudart64_12.dll") }
+          foreach ($d in $mustShip) { if (-not (Test-Path (Join-Path $dir $d))) { throw "동봉 누락: $d" } }
+          "OK"
+
+      - name: Launch app (vulkan; runner has no GPU → CPU)
+        if: matrix.backend == 'vulkan'
+        shell: pwsh
+        run: |
+          $p = Start-Process $env:APP_EXE -PassThru
+          Start-Sleep 15
+          if ($p.HasExited) { throw "앱이 바로 종료됨 (exit code $($p.ExitCode))" }
+          Stop-Process $p
+          "앱 실행 OK"
+
+      - name: Inference smoke test (engine CLI, Qwen3 0.6B on CPU)
+        if: matrix.backend == 'vulkan'
+        shell: pwsh
+        working-directory: src-tauri
+        run: |
+          cargo build --release --example chat --features vulkan
+          if ($LASTEXITCODE) { throw "example build failed" }
+          curl.exe -sSfL -o "$env:RUNNER_TEMP\q.gguf" "https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q4_K_M.gguf"
+          & "$env:CARGO_TARGET_DIR\release\examples\chat.exe" "$env:RUNNER_TEMP\q.gguf" --prompt "What is 2+3? Answer with one number." --max 64 --no-think 2>&1 | Tee-Object out.txt
+          if ($LASTEXITCODE) { throw "inference failed" }
+          if (-not (Select-String -Path out.txt -Pattern "tok/s")) { throw "no generation stats" }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RustLLM-windows-${{ matrix.backend }}
+          path: dist-win/*.exe
+          compression-level: 0
