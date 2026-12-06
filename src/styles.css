@@ -233,6 +233,8 @@ textarea.input { resize: vertical; min-height: 70px; }
 @keyframes spin { to { transform: rotate(360deg); } }
 .web-sources { margin-bottom: 8px; font-size: 12px; }
 .web-sources summary { cursor: pointer; color: var(--text-subtle); }
+.web-steps { margin: 4px 0 6px; padding-left: 18px; font-size: 12px; color: var(--text-subtle); display: flex; flex-direction: column; gap: 2px; }
+.web-steps-title { margin-top: 6px; font-size: 11px; color: var(--text-subtle); }
 .web-sources ol { margin: 6px 0 0; padding-left: 22px; display: flex; flex-direction: column; gap: 3px; }
 .web-sources a { color: var(--accent, #6ea8fe); text-decoration: none; }
 .web-sources a:hover { text-decoration: underline; }

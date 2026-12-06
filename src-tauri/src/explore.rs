@@ -101,21 +101,20 @@ const PAGE_JS: &str = r##"(() => {
   return JSON.stringify({ state: "ready", href: location.href, title: document.title, text: (root.innerText || "").slice(0, 30000), links: links.slice(0, 600), mark });
 })()"##;
 
+/// Enters the site of `hits[start]` (or of the best-matching result) and returns the pages read
+/// there, posts first, as numbered-source material.
+#[allow(clippy::too_many_arguments)]
 pub async fn explore(
     app: &AppHandle,
     st: &AppState,
     question: &str,
     query: &str,
-    today: &str,
+    hits: &[Hit],
+    start: Option<usize>,
     cancel: &Arc<AtomicBool>,
     on: &mut impl FnMut(Progress),
-) -> Result<String, String> {
-    on(Progress::Status(format!("Google에서 '{query}' 검색 중")));
-    let hits = web::google(app, query, cancel, on).await?;
+) -> Result<Vec<(Hit, String)>, String> {
     let tokens = keywords(query);
-    for h in &hits {
-        tracing::info!("explore hit: {} | {}", h.title, h.url);
-    }
     // The result that best matches the question's words, favouring institutions' own sites over
     // news about them (ties: Google's order).
     let all_words: Vec<(String, f64)> = tokens.iter().map(|t| (squash(t), 1.0)).collect();
@@ -124,16 +123,19 @@ pub async fn explore(
     let rank = |h: &Hit| link_score(&h.title, &all_words) + if institution(&h.url) { 1.0 } else { 0.0 };
     let site_of_hit = |h: &Hit| Url::parse(&h.url).map(|u| site_of(&u)).unwrap_or_default();
     let mut per_site: HashMap<String, f64> = HashMap::new();
-    for h in &hits {
+    for h in hits {
         *per_site.entry(site_of_hit(h)).or_default() += 0.75;
     }
     let total = |h: &Hit| rank(h) + per_site.get(&site_of_hit(h)).copied().unwrap_or(0.0) - 0.75;
-    let start = hits
-        .iter()
-        .enumerate()
-        .max_by(|(i, a), (j, b)| total(a).total_cmp(&total(b)).then(j.cmp(i)))
-        .map(|(_, h)| h)
-        .ok_or("검색 결과가 없습니다")?;
+    let start = match start.and_then(|i| hits.get(i)) {
+        Some(h) => h,
+        None => hits
+            .iter()
+            .enumerate()
+            .max_by(|(i, a), (j, b)| total(a).total_cmp(&total(b)).then(j.cmp(i)))
+            .map(|(_, h)| h)
+            .ok_or("검색 결과가 없습니다")?,
+    };
     let start_url = Url::parse(&start.url).map_err(|e| e.to_string())?;
     let site = site_of(&start_url);
 
@@ -172,7 +174,7 @@ pub async fn explore(
         let score = |l: &Link| link_score(&l.text, &weights);
         let nav_best = links.iter().filter(|l| !item_set.contains(&l.i)).map(|l| (score(l), *l)).filter(|(s, _)| *s > 0.0).max_by(|a, b| a.0.total_cmp(&b.0));
         let item_best = items.iter().map(|l| score(l)).fold(0.0, f64::max);
-        tracing::info!("explore page {} '{}': {} links, {} items (best {item_best}), nav best {:?}, weights {:?}", page.href, page.title, links.len(), items.len(), nav_best.map(|(s, l)| (s, l.text.clone())), weights);
+        tracing::debug!("explore page {} '{}': {} links, {} items (best {item_best}), nav best {:?}", page.href, page.title, links.len(), items.len(), nav_best.map(|(s, l)| (s, l.text.clone())));
 
         // A board: read its newest (or best matching) posts, then stop.
         if !items.is_empty() && nav_best.is_none_or(|(s, _)| s <= item_best) {
@@ -235,14 +237,11 @@ pub async fn explore(
     // Posts first, then the pages passed through (a board list itself lists titles and dates).
     let mut pages: Vec<&Visited> = visited.iter().filter(|v| v.post).collect();
     pages.extend(visited.iter().filter(|v| !v.post).rev());
-    pages.truncate(6);
-    let n_ctx = st.engine.current().map_or(4096, |m| m.n_ctx as usize);
-    let per_page = n_ctx.saturating_sub(3000).clamp(1500, 12000) / pages.len().max(1);
-    let hits: Vec<Hit> = pages.iter().map(|v| Hit { title: v.title.clone(), url: v.url.clone(), snippet: String::new() }).collect();
-    let texts: Vec<Option<String>> = pages.iter().map(|v| Some(web::truncate_chars(&tidy(&v.text), per_page))).collect();
-    let prompt = web::context_prompt(query, today, &hits, &texts, question);
-    on(Progress::Sources { query: query.to_string(), engine: "Google + 사이트 탐색", hits });
-    Ok(prompt)
+    pages.truncate(5);
+    Ok(pages
+        .into_iter()
+        .map(|v| (Hit { title: v.title.clone(), url: v.url.clone(), snippet: String::new() }, web::truncate_chars(&tidy(&v.text), 12000)))
+        .collect())
 }
 
 /// Follows a link (URL or script) and waits for the next page.

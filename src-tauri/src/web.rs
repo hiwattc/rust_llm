@@ -7,6 +7,10 @@
 //! pages have no command access). If Google gives nothing, Bing's plain HTML
 //! page is fetched directly. The top pages' text is then fetched and put in front of the
 //! question, numbered, so the model can cite `[1]`.
+//!
+//! The loaded model steers the research (`plan`, `judge`): it writes the queries, then after each
+//! search decides whether the pages answer the question, another search is needed, or a site
+//! must be entered (`explore.rs`), within `ROUNDS` decisions.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -48,6 +52,8 @@ pub struct WebOptions {
 pub enum Progress {
     /// Shown while working ("'…' 검색 중").
     Status(String),
+    /// A step of the research, kept with the answer ("판단: 추가 검색 '…'").
+    Step(String),
     Sources { query: String, engine: &'static str, hits: Vec<Hit> },
     Failed(String),
 }
@@ -67,8 +73,23 @@ fn http() -> &'static reqwest::Client {
 const DESKTOP_UA: &str =
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-/// Searches, reads the top pages and returns `messages` with the last user message wrapped in
-/// the results. On failure the messages come back unchanged (the answer goes on without the web).
+/// Pages read per search: the first search reads more, later ones fill gaps.
+const PAGES_NEXT: usize = 2;
+/// Times the model may look at what was found and ask for more (another search or a site visit).
+const ROUNDS: usize = 2;
+/// Sources given to the model at most.
+const MAX_SOURCES: usize = 8;
+
+/// A search result, and its page text once read.
+struct Found {
+    hit: Hit,
+    text: Option<String>,
+}
+
+/// Researches the question and returns `messages` with the last user message wrapped in what was
+/// found. The loaded model steers it: it plans the searches, then looks at what came back and
+/// decides whether that answers the question, needs another search, or needs a visit into a site
+/// (`explore.rs`). On failure the messages come back unchanged (the answer goes on without the web).
 pub async fn augment(
     app: &AppHandle,
     st: &AppState,
@@ -79,80 +100,218 @@ pub async fn augment(
 ) -> Vec<ChatMessage> {
     let Some(last) = messages.iter().rposition(|m| m.role == "user") else { return messages };
     let question = messages[last].content.clone();
+    let stopped = || cancel.load(Ordering::Relaxed);
 
-    on(Progress::Status("검색어 정하는 중".into()));
-    let query = search_query(st, &messages[..=last], cancel).await;
-    if cancel.load(Ordering::Relaxed) {
+    on(Progress::Status("검색 계획 세우는 중".into()));
+    let plan = plan(st, &messages[..=last], &opts.today, cancel).await;
+    if stopped() {
         return messages;
     }
-
+    if !plan.reason.is_empty() {
+        on(Progress::Step(format!("계획: {}", plan.reason)));
+    }
+    let mut explore_at: Option<Option<usize>> = None;
     if opts.deep {
-        match crate::explore::explore(app, st, &question, &query, &opts.today, cancel, &mut on).await {
-            Ok(prompt) => {
-                messages[last].content = prompt;
-                return messages;
-            }
-            Err(e) if cancel.load(Ordering::Relaxed) => {
-                tracing::info!("explore cancelled: {e}");
-                return messages;
-            }
-            Err(e) => {
-                tracing::info!("explore: {e}");
-                on(Progress::Status(format!("사이트 탐색 실패 ({e}), 검색 결과로 답합니다")));
-            }
-        }
+        explore_at = Some(None);
+    } else if plan.explore {
+        on(Progress::Step("판단: 사이트에 직접 들어가 게시판·글을 봐야 하는 질문".into()));
+        explore_at = Some(None);
     }
 
-    on(Progress::Status(format!("Google에서 '{query}' 검색 중")));
-    let (engine, hits) = match google(app, &query, cancel, &mut on).await {
-        Ok(h) if !h.is_empty() => ("Google", h),
-        google_result => {
-            if cancel.load(Ordering::Relaxed) {
+    let mut found: Vec<Found> = Vec::new();
+    let mut queries: Vec<String> = Vec::new();
+    let mut pending = plan.queries;
+    let mut used_bing = false;
+    let mut explored: Vec<(Hit, String)> = Vec::new();
+    let mut rounds = 0;
+    loop {
+        for q in std::mem::take(&mut pending) {
+            if queries.iter().any(|x| x == &q) {
+                continue;
+            }
+            queries.push(q.clone());
+            let read_n = if queries.len() == 1 { PAGES } else { PAGES_NEXT };
+            match search(app, &q, cancel, &mut on).await {
+                Ok((engine, hits)) => {
+                    used_bing |= engine != "Google";
+                    let before = found.len();
+                    for h in hits.into_iter().take(HITS) {
+                        if !found.iter().any(|f| f.hit.url == h.url) {
+                            found.push(Found { hit: h, text: None });
+                        }
+                    }
+                    on(Progress::Step(format!("검색 '{q}' → 새 결과 {}개 ({engine})", found.len() - before)));
+                    read_pages(&mut found[before..], read_n, &mut on).await;
+                }
+                Err(e) => on(Progress::Step(format!("검색 '{q}' 실패: {e}"))),
+            }
+            if stopped() {
                 return messages;
             }
-            if let Err(e) = &google_result {
-                tracing::info!("google search: {e}");
-            }
-            on(Progress::Status(format!("Bing에서 '{query}' 검색 중")));
-            match bing(&query).await {
-                Ok(h) if !h.is_empty() => ("Bing", h),
-                Ok(_) => {
-                    on(Progress::Failed("웹 검색 결과가 없습니다. 검색 없이 답합니다.".into()));
-                    return messages;
+        }
+        if found.is_empty() {
+            on(Progress::Failed("웹 검색 결과가 없습니다. 검색 없이 답합니다.".into()));
+            return messages;
+        }
+
+        if let Some(start) = explore_at.take() {
+            let hits: Vec<Hit> = found.iter().map(|f| f.hit.clone()).collect();
+            match crate::explore::explore(app, st, &question, &queries[0], &hits, start, cancel, &mut on).await {
+                Ok(pages) => {
+                    on(Progress::Step(format!("사이트 탐색: 페이지 {}개 읽음", pages.len())));
+                    explored = pages;
                 }
+                Err(_) if stopped() => return messages,
                 Err(e) => {
-                    on(Progress::Failed(format!("웹 검색 실패: {e}. 검색 없이 답합니다.")));
-                    return messages;
+                    tracing::info!("explore: {e}");
+                    on(Progress::Step(format!("사이트 탐색 실패 ({e}), 검색 결과로 답합니다")));
                 }
             }
+            // A site visit is the deepest step: answer from it.
+            break;
         }
-    };
-    let hits: Vec<Hit> = hits.into_iter().take(HITS).collect();
-    if cancel.load(Ordering::Relaxed) {
-        return messages;
+        if rounds >= ROUNDS {
+            break;
+        }
+        rounds += 1;
+        on(Progress::Status("찾은 자료로 답할 수 있는지 판단 중".into()));
+        let verdict = judge(st, &question, &opts.today, &found, &queries, cancel).await;
+        if stopped() {
+            return messages;
+        }
+        match verdict {
+            Verdict::Enough(why) => {
+                on(Progress::Step(format!("판단: 충분{}", reason_suffix(&why))));
+                break;
+            }
+            Verdict::Search(q, why) if !queries.iter().any(|x| same_search(x, &q)) => {
+                on(Progress::Step(format!("판단: 추가 검색 '{q}'{}", reason_suffix(&why))));
+                pending.push(q);
+            }
+            // The same search again: searching is not finding it. A site's own list may.
+            Verdict::Search(_, why) if explored.is_empty() && wants_list(&question, &why) => {
+                on(Progress::Step(format!("판단: 검색으로는 안 나와 사이트에 들어가 확인{}", reason_suffix(&why))));
+                explore_at = Some(None);
+            }
+            Verdict::Search(..) => {
+                on(Progress::Step("판단: 더 찾을 검색어가 없어 지금 자료로 답함".into()));
+                break;
+            }
+            Verdict::Explore(n, why) => {
+                let target = n.and_then(|n| found.get(n)).map(|f| format!(" ({})", host_of(&f.hit.url))).unwrap_or_default();
+                on(Progress::Step(format!("판단: 사이트에 들어가 확인{target}{}", reason_suffix(&why))));
+                explore_at = Some(n);
+            }
+        }
     }
 
-    on(Progress::Status(format!("검색 결과 {}개 중 {}개 페이지 읽는 중", hits.len(), PAGES.min(hits.len()))));
+    // Pages read inside a site first (the posts asked about), then the search results.
+    let mut hits: Vec<Hit> = Vec::new();
+    let mut texts: Vec<Option<String>> = Vec::new();
+    for (h, t) in &explored {
+        hits.push(h.clone());
+        texts.push(Some(t.clone()));
+    }
+    for f in &found {
+        if hits.len() >= MAX_SOURCES {
+            break;
+        }
+        if !hits.iter().any(|h| h.url == f.hit.url) {
+            hits.push(f.hit.clone());
+            texts.push(f.text.clone());
+        }
+    }
     let n_ctx = st.engine.current().map_or(4096, |m| m.n_ctx as usize);
     // Leave room for the history and the answer; Korean text is ~1 token per 1–2 chars.
     let budget = n_ctx.saturating_sub(3000).clamp(1500, 12000);
-    let per_page = budget / (PAGES + 1);
-    let tasks: Vec<_> = hits
-        .iter()
-        .take(PAGES)
-        .map(|h| {
-            let url = h.url.clone();
-            tauri::async_runtime::spawn(async move { page_text(&url, per_page).await })
-        })
-        .collect();
-    let mut texts = Vec::with_capacity(tasks.len());
-    for t in tasks {
-        texts.push(t.await.ok().flatten());
-    }
-
+    let per_page = budget / (texts.iter().filter(|t| t.is_some()).count() + 1);
+    let texts: Vec<Option<String>> = texts.into_iter().map(|t| t.map(|t| truncate_chars(&t, per_page))).collect();
+    let query = queries.join(" · ");
+    let engine = match (used_bing, explored.is_empty()) {
+        (false, true) => "Google",
+        (true, true) => "Google·Bing",
+        (_, false) => "Google + 사이트 탐색",
+    };
     messages[last].content = context_prompt(&query, &opts.today, &hits, &texts, &question);
     on(Progress::Sources { query, engine, hits });
     messages
+}
+
+/// The question (or the model's reason) is about a list of posts on a site.
+fn wants_list(question: &str, why: &str) -> bool {
+    ["공지", "게시판", "게시물", "게시글", "목록", "보도자료", "공고", "새소식", "최신 글", "최근 글"].iter().any(|w| question.contains(w) || why.contains(w))
+}
+
+/// Two queries that would find the same pages: the same words, give or take numbers (years).
+fn same_search(a: &str, b: &str) -> bool {
+    let words = |q: &str| -> Vec<String> {
+        crate::explore::keywords(q).into_iter().filter(|w| !w.chars().all(|c| c.is_ascii_digit() || "년월일".contains(c))).collect()
+    };
+    let (wa, wb) = (words(a), words(b));
+    wa == wb || (!wb.is_empty() && wb.iter().all(|w| wa.contains(w))) || (!wa.is_empty() && wa.iter().all(|w| wb.contains(w)))
+}
+
+fn reason_suffix(why: &str) -> String {
+    if why.is_empty() { String::new() } else { format!(" — {why}") }
+}
+
+fn host_of(url: &str) -> String {
+    Url::parse(url).ok().and_then(|u| u.host_str().map(|h| h.trim_start_matches("www.").to_string())).unwrap_or_default()
+}
+
+/// Google in the pane; Bing fills in when Google's usable results are few.
+async fn search(app: &AppHandle, query: &str, cancel: &AtomicBool, on: &mut impl FnMut(Progress)) -> Result<(&'static str, Vec<Hit>), String> {
+    on(Progress::Status(format!("Google에서 '{query}' 검색 중")));
+    let mut hits = match google(app, query, cancel, on).await {
+        Ok(h) => h,
+        Err(e) => {
+            tracing::info!("google search: {e}");
+            Vec::new()
+        }
+    };
+    if hits.len() >= 4 {
+        return Ok(("Google", hits));
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err("취소".into());
+    }
+    on(Progress::Status(format!("Bing에서 '{query}' 검색 중")));
+    let from_google = !hits.is_empty();
+    match bing(query).await {
+        Ok(more) => {
+            for h in more {
+                if !hits.iter().any(|x| x.url == h.url) {
+                    hits.push(h);
+                }
+            }
+        }
+        Err(e) if hits.is_empty() => return Err(e),
+        Err(e) => tracing::info!("bing search: {e}"),
+    }
+    match (from_google, hits.is_empty()) {
+        (_, true) => Err("결과 없음".into()),
+        (true, false) => Ok(("Google·Bing", hits)),
+        (false, false) => Ok(("Bing", hits)),
+    }
+}
+
+/// Reads the first `n` unread results' pages in parallel (kept long; cut to size at the end).
+async fn read_pages(found: &mut [Found], n: usize, on: &mut impl FnMut(Progress)) {
+    let idx: Vec<usize> = (0..found.len()).filter(|&i| found[i].text.is_none()).take(n).collect();
+    if idx.is_empty() {
+        return;
+    }
+    on(Progress::Status(format!("페이지 {}개 읽는 중", idx.len())));
+    let tasks: Vec<_> = idx
+        .iter()
+        .map(|&i| {
+            let url = found[i].hit.url.clone();
+            tauri::async_runtime::spawn(async move { page_text(&url, 12000).await })
+        })
+        .collect();
+    for (i, t) in idx.into_iter().zip(tasks) {
+        found[i].text = t.await.ok().flatten();
+    }
 }
 
 pub fn context_prompt(query: &str, today: &str, hits: &[Hit], texts: &[Option<String>], question: &str) -> String {
@@ -169,17 +328,28 @@ pub fn context_prompt(query: &str, today: &str, hits: &[Hit], texts: &[Option<St
     s
 }
 
-// ---------- search query ----------
+// ---------- the model's plan and judgement ----------
 
-/// A short question is searched as is; a follow-up ("그럼 가격은?") or a long message is turned
-/// into a standalone query by the loaded model.
-async fn search_query(st: &AppState, messages: &[ChatMessage], cancel: &Arc<AtomicBool>) -> String {
+#[derive(Debug, PartialEq)]
+pub struct Plan {
+    pub reason: String,
+    /// One or two queries, searched in order.
+    pub queries: Vec<String>,
+    /// The question is about a site's own board / notices / newest posts.
+    pub explore: bool,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Verdict {
+    Enough(String),
+    Search(String, String),
+    /// Go into the site of this result (0-based), or the best-matching one.
+    Explore(Option<usize>, String),
+}
+
+/// The model plans the search: what to find, the queries, and whether a site must be visited.
+async fn plan(st: &AppState, messages: &[ChatMessage], today: &str, cancel: &Arc<AtomicBool>) -> Plan {
     let question = messages.last().map(|m| m.content.trim().to_string()).unwrap_or_default();
-    let followup = messages.iter().filter(|m| m.role == "user").count() > 1;
-    let short = question.chars().count() <= 60 && !question.contains('\n');
-    if short && !followup {
-        return question;
-    }
     let mut convo = String::new();
     for m in messages.iter().filter(|m| m.role != "system").rev().skip(1).take(4).collect::<Vec<_>>().into_iter().rev() {
         let who = if m.role == "user" { "사용자" } else { "어시스턴트" };
@@ -187,20 +357,110 @@ async fn search_query(st: &AppState, messages: &[ChatMessage], cancel: &Arc<Atom
         convo.push_str(&format!("{who}: {text}\n"));
     }
     let prompt = format!(
-        "{}마지막 질문: {}\n\n위 질문의 답을 찾기 위해 검색창에 넣을 검색어 하나를 쓰세요. 앞 대화에 나온 대상 이름 등을 채워 넣고, 검색어만 한 줄로 쓰세요.",
-        if convo.is_empty() { String::new() } else { format!("앞 대화:\n{convo}\n") },
+        "오늘 날짜: {today}\n{}질문: {}\n\n\
+         이 질문에 답하려고 웹을 검색합니다. 무엇을 찾아야 하는지 생각하고, 아래 형식 그대로만 쓰세요.\n\
+         이유: (무엇을 어디서 찾아야 하는지 한 문장)\n\
+         검색어: (검색창에 넣을 짧은 검색어. 앞 대화의 대상 이름을 채우세요. 날짜는 꼭 필요할 때만)\n\
+         검색어: (전혀 다른 정보가 더 필요할 때만 하나 더. 비슷한 검색어면 이 줄은 쓰지 마세요)\n\
+         사이트탐색: (특정 기관·회사 사이트의 공지·게시판·목록·최신 글을 직접 봐야 하면 예, 아니면 아니오)",
+        if convo.is_empty() { String::new() } else { format!("앞 대화:\n{convo}") },
         question.chars().take(1000).collect::<String>()
     );
-    let msgs = vec![ChatMessage::new("user", prompt)];
-    let got = complete(st, msgs, 48, cancel.clone()).await.unwrap_or_default();
-    clean_query(&got).unwrap_or_else(|| question.chars().take(120).collect())
+    let got = complete(st, vec![ChatMessage::new("user", prompt)], 160, cancel.clone()).await.unwrap_or_default();
+    tracing::debug!("web plan: {got:?}");
+    parse_plan(&got, &question)
+}
+
+pub fn parse_plan(raw: &str, question: &str) -> Plan {
+    let mut queries: Vec<String> = Vec::new();
+    for q in fields(raw, "검색어").into_iter().filter_map(|q| clean_query(&q)) {
+        if queries.len() < 2 && !queries.iter().any(|x| same_search(x, &q)) {
+            queries.push(q);
+        }
+    }
+    if queries.is_empty() {
+        queries.push(clean_query(question).unwrap_or_else(|| question.chars().take(120).collect()));
+    }
+    let explore = fields(raw, "사이트탐색").first().is_some_and(|v| v.starts_with('예') || v.to_lowercase().starts_with("yes"));
+    Plan { reason: first_field(raw, "이유"), queries, explore }
+}
+
+/// The model looks at what was found and decides what to do next.
+async fn judge(st: &AppState, question: &str, today: &str, found: &[Found], queries: &[String], cancel: &Arc<AtomicBool>) -> Verdict {
+    let mut list = String::new();
+    for (i, f) in found.iter().take(MAX_SOURCES).enumerate() {
+        let body = f.text.as_deref().filter(|t| t.chars().count() > f.hit.snippet.chars().count()).unwrap_or(&f.hit.snippet);
+        let body: String = body.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(260).collect();
+        list.push_str(&format!("[{}] {} ({})\n{}\n", i + 1, f.hit.title, host_of(&f.hit.url), body));
+    }
+    let prompt = format!(
+        "오늘 날짜: {today}\n질문: {question}\n이미 검색한 검색어: {}\n\n지금까지 찾은 자료:\n{list}\n\
+         이 자료만으로 질문에 정확히 답할 수 있는지 판단하고, 아래 형식 그대로만 쓰세요.\n\
+         이유: (한 문장)\n\
+         판단: 충분 / 추가검색 / 사이트탐색 중 하나\n\
+         검색어: (추가검색일 때: 빠진 정보를 찾을 새 검색어)\n\
+         번호: (사이트탐색일 때: 들어가 볼 자료 번호)\n\
+         참고: 기관·회사 사이트의 공지·게시판·최신 글 목록이 필요하면 추가검색보다 사이트탐색이 낫습니다 \
+         (검색 결과에는 최신 글이 잘 나오지 않습니다). 이미 한 검색어를 다시 쓰지 마세요.",
+        queries.join(", ")
+    );
+    let got = complete(st, vec![ChatMessage::new("user", prompt)], 120, cancel.clone()).await.unwrap_or_default();
+    tracing::debug!("web judge: {got:?}");
+    parse_verdict(&got, found.len().min(MAX_SOURCES))
+}
+
+pub fn parse_verdict(raw: &str, n_found: usize) -> Verdict {
+    let why = first_field(raw, "이유");
+    let decision = first_field(raw, "판단");
+    if decision.contains("추가") || decision.contains("검색") && !decision.contains("탐색") {
+        if let Some(q) = fields(raw, "검색어").into_iter().find_map(|q| clean_query(&q)) {
+            return Verdict::Search(q, why);
+        }
+    } else if decision.contains("탐색") || decision.contains("사이트") {
+        let n = first_field(raw, "번호")
+            .chars()
+            .skip_while(|c| !c.is_ascii_digit())
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+            .parse::<usize>()
+            .ok()
+            .and_then(|n| n.checked_sub(1))
+            .filter(|&n| n < n_found);
+        return Verdict::Explore(n, why);
+    }
+    Verdict::Enough(why)
+}
+
+/// Values of `key: value` lines (markdown bullets and bold tolerated).
+fn fields(raw: &str, key: &str) -> Vec<String> {
+    raw.lines()
+        .filter_map(|l| {
+            let l = l.trim().trim_start_matches(['-', '*', '•', ' ']);
+            let rest = l.strip_prefix(key)?.trim_start_matches(['*', ' ']);
+            let v = rest.strip_prefix([':', '：'])?.trim().trim_matches('*').trim();
+            (!v.is_empty() && !v.starts_with('(')).then(|| v.to_string())
+        })
+        .collect()
+}
+
+fn first_field(raw: &str, key: &str) -> String {
+    fields(raw, key).into_iter().next().map(|v| v.chars().take(120).collect()).unwrap_or_default()
 }
 
 fn clean_query(raw: &str) -> Option<String> {
     let line = raw.lines().map(str::trim).find(|l| !l.is_empty())?;
     let line = line.trim_start_matches("검색어").trim_start_matches([':', '：', ' ']);
     let q = line.trim_matches(|c: char| c == '"' || c == '\'' || c == '“' || c == '”' || c == '`' || c.is_whitespace());
-    (!q.is_empty() && q.chars().count() <= 120).then(|| q.to_string())
+    // Some models space numbers out ("2026 년 12 월").
+    let mut out = String::new();
+    let mut it = q.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == ' ' && out.ends_with(|p: char| p.is_ascii_digit()) && it.peek().is_some_and(|n| "년월일".contains(*n)) {
+            continue;
+        }
+        out.push(c);
+    }
+    (!out.is_empty() && out.chars().count() <= 120).then_some(out)
 }
 
 /// One short, non-streamed answer from the loaded model (thinking off).
@@ -295,7 +555,7 @@ pub fn set_browser_bounds(app: &AppHandle, rect: Option<(f64, f64, f64, f64)>, v
 /// Reads the result page: `{state, href, hits}`. state: loading | results | empty | blocked | consent.
 const GOOGLE_JS: &str = r##"(() => {
   const href = location.href;
-  const out = (state, hits) => JSON.stringify({ state, href, hits: hits || [] });
+  const out = (state, hits) => JSON.stringify({ state, href, hits: hits || [], complete: document.readyState === "complete" });
   if (location.hostname.startsWith("consent.")) return out("consent");
   if (location.pathname.startsWith("/sorry") || document.querySelector("#captcha-form, iframe[src*='recaptcha']")) return out("blocked");
   if (document.readyState === "loading") return out("loading");
@@ -328,6 +588,8 @@ struct PageState {
     state: String,
     href: String,
     hits: Vec<Hit>,
+    #[serde(default)]
+    complete: bool,
 }
 
 pub(crate) async fn google(app: &AppHandle, query: &str, cancel: &AtomicBool, on: &mut impl FnMut(Progress)) -> Result<Vec<Hit>, String> {
@@ -336,6 +598,9 @@ pub(crate) async fn google(app: &AppHandle, query: &str, cancel: &AtomicBool, on
     let start = Instant::now();
     let mut waiting_user = false;
     let mut empty_since: Option<Instant> = None;
+    // Results render in steps: take them once the page has loaded and the list stopped growing.
+    let mut last_count = 0;
+    let mut results_since: Option<Instant> = None;
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err("취소".into());
@@ -353,8 +618,26 @@ pub(crate) async fn google(app: &AppHandle, query: &str, cancel: &AtomicBool, on
         });
         match page.state.as_str() {
             "results" if current => {
-                let hits = resolve_google_links(page.hits).await;
-                return Ok(hits);
+                let since = *results_since.get_or_insert_with(Instant::now);
+                let settled = page.complete && page.hits.len() == last_count;
+                last_count = page.hits.len();
+                if settled || since.elapsed() > Duration::from_secs(4) {
+                    let found = page.hits.len();
+                    // `/goto` links resolve only within the browser's Google session.
+                    let wv = win.clone();
+                    let cookies = tauri::async_runtime::spawn_blocking(move || {
+                        let url = Url::parse("https://www.google.com/").ok()?;
+                        let c = wv.cookies_for_url(url).ok()?;
+                        Some(c.iter().map(|c| format!("{}={}", c.name(), c.value())).collect::<Vec<_>>().join("; "))
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                    let hits = resolve_google_links(page.hits, &cookies).await;
+                    tracing::debug!("google '{query}': {found} results, {} resolved", hits.len());
+                    return Ok(hits);
+                }
             }
             "blocked" | "consent" => {
                 if !waiting_user {
@@ -382,13 +665,14 @@ pub(crate) async fn google(app: &AppHandle, query: &str, cancel: &AtomicBool, on
 }
 
 /// Google hides result targets behind `/goto?url=<opaque>` (answered with a 302 to the target)
-/// or `/url?q=<target>`. Unresolvable results are dropped.
-async fn resolve_google_links(hits: Vec<Hit>) -> Vec<Hit> {
+/// or `/url?q=<target>`. Some `/goto` links answer with a "checking your request" page meant to
+/// stop automated clients instead: those results are dropped (and `search` adds Bing's).
+async fn resolve_google_links(hits: Vec<Hit>, cookies: &str) -> Vec<Hit> {
     static NO_REDIRECT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     let client = NO_REDIRECT
         .get_or_init(|| {
             reqwest::Client::builder()
-                .user_agent(DESKTOP_UA)
+                .user_agent(BROWSER_UA.unwrap_or(DESKTOP_UA))
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(5))
                 .build()
@@ -399,6 +683,7 @@ async fn resolve_google_links(hits: Vec<Hit>) -> Vec<Hit> {
         .into_iter()
         .map(|mut h| {
             let client = client.clone();
+            let cookies = cookies.to_string();
             tauri::async_runtime::spawn(async move {
                 let u = Url::parse(&h.url).ok()?;
                 if !u.host_str().is_some_and(|x| x.contains("google.")) {
@@ -407,7 +692,11 @@ async fn resolve_google_links(hits: Vec<Hit>) -> Vec<Hit> {
                 let target = if u.path() == "/url" {
                     u.query_pairs().find(|(k, _)| k == "q" || k == "url").map(|(_, v)| v.into_owned())
                 } else {
-                    let r = client.get(u).send().await.ok()?;
+                    let mut req = client.get(u);
+                    if !cookies.is_empty() {
+                        req = req.header(reqwest::header::COOKIE, cookies.clone());
+                    }
+                    let r = req.send().await.ok()?;
                     r.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()).map(str::to_string)
                 }?;
                 (target.starts_with("https://") || target.starts_with("http://")).then(|| {
@@ -615,6 +904,25 @@ mod tests {
     fn query_cleanup() {
         assert_eq!(clean_query("  \n검색어: \"아이폰 17 가격\"\n설명").as_deref(), Some("아이폰 17 가격"));
         assert_eq!(clean_query(""), None);
+        assert_eq!(clean_query("보안공지 2026 년 12 월").as_deref(), Some("보안공지 2026년 12월"));
+        assert!(same_search("갤럭시 S26 울트라 출시일 가격", "갤럭시 S26 울트라 출시일 가격 2026"));
+        assert!(same_search("KISA 보안공지 2026", "KISA 보안공지 2026년 12월 6일"));
+        assert!(!same_search("갤럭시 S26 가격", "갤럭시 S26 배터리 수명"));
+    }
+
+    #[test]
+    fn plan_and_verdict_parsing() {
+        let p = parse_plan("이유: 최신 공지를 찾아야 함\n**검색어:** KISA 보안공지 2026\n- 검색어: \"보호나라 보안공지\"\n검색어: (필요 없음)\n사이트탐색: 예", "q");
+        assert_eq!(p, Plan { reason: "최신 공지를 찾아야 함".into(), queries: vec!["KISA 보안공지 2026".into(), "보호나라 보안공지".into()], explore: true });
+        let p = parse_plan("엉뚱한 출력", "서울 날씨");
+        assert_eq!((p.queries, p.explore), (vec!["서울 날씨".to_string()], false));
+
+        assert_eq!(parse_verdict("이유: 가격이 없음\n판단: 추가검색\n검색어: 아이폰 17 가격", 5), Verdict::Search("아이폰 17 가격".into(), "가격이 없음".into()));
+        assert_eq!(parse_verdict("판단: 사이트탐색\n번호: [2]", 5), Verdict::Explore(Some(1), String::new()));
+        assert_eq!(parse_verdict("판단: 사이트탐색\n번호: 9", 5), Verdict::Explore(None, String::new()));
+        assert_eq!(parse_verdict("이유: 다 있음\n판단: 충분", 5), Verdict::Enough("다 있음".into()));
+        // Asked for more without saying what: answer with what there is.
+        assert_eq!(parse_verdict("판단: 추가검색", 5), Verdict::Enough(String::new()));
     }
 
     #[test]

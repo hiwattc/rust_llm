@@ -46,6 +46,8 @@ interface Msg {
   web_query?: string;
   web_engine?: string;
   web_error?: string;
+  /// The research steps: the model's plan and decisions.
+  web_steps?: string[];
   /// While searching (not saved).
   web_status?: string;
 }
@@ -211,6 +213,7 @@ type StreamEvent =
   | { type: "error"; message: string }
   | { type: "search"; status: string }
   | { type: "sources"; query: string; engine: string; sources: Source[] }
+  | { type: "searchstep"; text: string }
   | { type: "searchfailed"; message: string };
 type DownloadEvent =
   | { type: "progress"; received: number; total: number }
@@ -384,9 +387,9 @@ function updateComposer() {
   }
   els.hint.textContent = loaded
     ? deepOn
-      ? "🧭 깊이 탐색 켜짐 · 검색한 사이트에 들어가 게시판·글까지 읽고 답합니다 (20~40초)"
+      ? "🧭 깊이 탐색 켜짐 · 항상 사이트에 들어가 게시판·글까지 읽고 답합니다 (20~40초)"
       : webOn
-        ? "🌐 웹 검색 켜짐 · 질문하면 오른쪽 브라우저에서 검색하고 출처와 함께 답합니다"
+        ? "🌐 웹 검색 켜짐 · 모델이 검색을 계획하고, 부족하면 더 검색하거나 사이트에 들어가 확인합니다"
         : "" : status?.engine.loading ? "모델을 불러오는 중입니다…" : "먼저 모델을 불러오세요 (상단 모델 선택 또는 .gguf 파일을 창에 끌어다 놓기)";
 }
 
@@ -653,11 +656,13 @@ function updateImageMessage(el: HTMLElement, m: Msg, streaming: boolean) {
 
 /// Search progress while working; afterwards the folded list of sources.
 function updateWebBlock(box: HTMLElement, m: Msg, streaming: boolean) {
-  const key = m.web_status && streaming ? "s:" + m.web_status : m.sources?.length ? "r:" + m.sources.length : m.web_error ? "e" : "";
+  const steps = m.web_steps ?? [];
+  const key = (m.web_status && streaming ? "s:" + m.web_status : m.sources?.length ? "r:" + m.sources.length : m.web_error ? "e" : "") + "|" + steps.length;
   if (box.dataset.key === key) return; // keep the user's open/closed state
   box.dataset.key = key;
+  const stepList = steps.length ? `<ul class="web-steps">${steps.map((t) => `<li>${escapeHtml(t)}</li>`).join("")}</ul>` : "";
   if (key.startsWith("s:")) {
-    box.innerHTML = `<div class="web-status"><span class="spinner"></span>🌐 ${escapeHtml(m.web_status!)}…</div>`;
+    box.innerHTML = `<div class="web-status"><span class="spinner"></span>🌐 ${escapeHtml(m.web_status!)}…</div>${stepList}`;
   } else if (key.startsWith("r:")) {
     const items = m.sources!
       .map((s, i) => {
@@ -671,9 +676,10 @@ function updateWebBlock(box: HTMLElement, m: Msg, streaming: boolean) {
       })
       .join("");
     const q = m.web_query ? ` · “${escapeHtml(m.web_query)}”` : "";
-    box.innerHTML = `<details class="web-sources"><summary>🌐 웹 검색 출처 ${m.sources!.length}개${q}${m.web_engine ? ` · ${escapeHtml(m.web_engine)}` : ""}</summary><ol>${items}</ol></details>`;
-  } else if (key === "e") {
-    box.innerHTML = `<div class="web-status warn">⚠ ${escapeHtml(m.web_error!)}</div>`;
+    const how = stepList ? `<div class="web-steps-title">검색 과정</div>${stepList}` : "";
+    box.innerHTML = `<details class="web-sources"><summary>🌐 웹 검색 출처 ${m.sources!.length}개${q}${m.web_engine ? ` · ${escapeHtml(m.web_engine)}` : ""}</summary>${how}<ol>${items}</ol></details>`;
+  } else if (key.startsWith("e")) {
+    box.innerHTML = `<div class="web-status warn">⚠ ${escapeHtml(m.web_error!)}</div>${stepList}`;
   } else box.innerHTML = "";
 }
 
@@ -862,6 +868,9 @@ async function reply() {
       scheduleStreamRender();
     } else if (ev.type === "search") {
       m.web_status = ev.status;
+      scheduleStreamRender();
+    } else if (ev.type === "searchstep") {
+      (m.web_steps ??= []).push(ev.text);
       scheduleStreamRender();
     } else if (ev.type === "sources") {
       delete m.web_status;

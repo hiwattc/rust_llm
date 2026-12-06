@@ -65,6 +65,7 @@ pub enum StreamEvent {
     Error { message: String },
     /// Web search progress, before the answer starts.
     Search { status: String },
+    SearchStep { text: String },
     Sources { query: String, engine: &'static str, sources: Vec<web::Hit> },
     SearchFailed { message: String },
 }
@@ -99,6 +100,7 @@ pub fn chat_send(
         let messages = web::augment(&app, &st, messages, &web, &cancel, |p| {
             let _ = ch.send(match p {
                 web::Progress::Status(status) => StreamEvent::Search { status },
+                web::Progress::Step(text) => StreamEvent::SearchStep { text },
                 web::Progress::Sources { query, engine, hits } => StreamEvent::Sources { query, engine, sources: hits },
                 web::Progress::Failed(message) => StreamEvent::SearchFailed { message },
             });
