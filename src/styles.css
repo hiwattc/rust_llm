@@ -223,3 +223,17 @@ textarea.input { resize: vertical; min-height: 70px; }
   #app.with-preview #sidebar { display: none; }
   .preview { position: fixed; top: 0; right: 0; bottom: 0; width: min(560px, 70vw); z-index: 5; box-shadow: -10px 0 40px rgba(0, 0, 0, 0.4); }
 }
+
+/* web search */
+.mode-btn.dim { opacity: 0.35; }
+.msg .web:empty { display: none; }
+.web-status { font-size: 12px; color: var(--text-subtle); margin-bottom: 8px; display: flex; align-items: center; gap: 6px; }
+.web-status.warn { color: var(--warn, #d9a441); }
+.spinner { width: 10px; height: 10px; border: 2px solid var(--border); border-top-color: var(--accent, #6ea8fe); border-radius: 50%; animation: spin 0.8s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+.web-sources { margin-bottom: 8px; font-size: 12px; }
+.web-sources summary { cursor: pointer; color: var(--text-subtle); }
+.web-sources ol { margin: 6px 0 0; padding-left: 22px; display: flex; flex-direction: column; gap: 3px; }
+.web-sources a { color: var(--accent, #6ea8fe); text-decoration: none; }
+.web-sources a:hover { text-decoration: underline; }
+a.cite { font-size: 0.75em; vertical-align: super; text-decoration: none; color: var(--accent, #6ea8fe); margin-left: 1px; }

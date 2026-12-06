@@ -179,3 +179,18 @@ export function renderMarkdown(src: string): string {
   out.push(blocks(text.join("\n")));
   return out.join("");
 }
+
+/// Turns the model's "[1]" citations into links to the numbered sources (outside code).
+export function linkCitations(html: string, sources: { title: string; url: string }[]): string {
+  return html
+    .split(/(<pre[\s\S]*?<\/pre>|<code>[\s\S]*?<\/code>|<a [\s\S]*?<\/a>)/)
+    .map((part, i) =>
+      i % 2 === 1
+        ? part
+        : part.replace(/\[(\d{1,2})\]/g, (all, n: string) => {
+            const s = sources[Number(n) - 1];
+            return s ? `<a class="cite" href="${escapeHtml(s.url)}" data-ext="1" title="${escapeHtml(s.title)}">[${n}]</a>` : all;
+          }),
+    )
+    .join("");
+}

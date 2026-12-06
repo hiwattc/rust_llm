@@ -16,6 +16,7 @@ pub mod images;
 pub mod models;
 pub mod music;
 pub mod preview;
+mod web;
 pub mod server;
 pub mod state;
 pub mod store;
@@ -76,6 +77,7 @@ pub fn run() {
             commands::model_unload,
             commands::chat_send,
             commands::chat_stop,
+            commands::browser_open,
             commands::chats_list,
             commands::chat_get,
             commands::chat_save,
@@ -101,6 +103,15 @@ pub fn run() {
             commands::music_unload,
             commands::music_read,
         ])
+        .on_window_event(|window, event| {
+            // The search browser is a helper: it goes with the main window.
+            if window.label() == "main"
+                && let tauri::WindowEvent::Destroyed = event
+                && let Some(b) = window.app_handle().get_webview_window(web::BROWSER_LABEL)
+            {
+                let _ = b.destroy();
+            }
+        })
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
     app.run(|handle, event| {

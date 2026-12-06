@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { renderMarkdown } from "./markdown";
+import { linkCitations, renderMarkdown } from "./markdown";
 
 describe("renderMarkdown", () => {
   it("escapes html from the model", () => {
@@ -32,5 +32,13 @@ describe("renderMarkdown", () => {
   });
   it("snake_case words are not italic", () => {
     expect(renderMarkdown("my_var_name")).not.toContain("<em>");
+  });
+});
+
+describe("linkCitations", () => {
+  const src = [{ title: "A", url: "https://a.example/?x=1&y=2" }];
+  it("links known numbers outside code", () => {
+    const html = linkCitations("<p>사실이다 [1] 그리고 [3]</p><pre><code>arr[1]</code></pre>", src);
+    expect(html).toBe('<p>사실이다 <a class="cite" href="https://a.example/?x=1&amp;y=2" data-ext="1" title="A">[1]</a> 그리고 [3]</p><pre><code>arr[1]</code></pre>');
   });
 });

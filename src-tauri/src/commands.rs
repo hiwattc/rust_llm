@@ -11,6 +11,7 @@ use tauri::ipc::Channel;
 use crate::engine::{EngineStatus, GenEvent, GenStats, ModelInfo};
 use crate::images::{self, GenRequest, ImageEvent, ImageMeta};
 use crate::music;
+use crate::web;
 use crate::models::{self, DownloadProgress, ModelEntry};
 use crate::state::AppState;
 use crate::store::{Chat, ChatSummary, Settings};
@@ -62,11 +63,22 @@ pub enum StreamEvent {
     Text { text: String, thinking: bool },
     Done { stats: GenStats },
     Error { message: String },
+    /// Web search progress, before the answer starts.
+    Search { status: String },
+    Sources { query: String, engine: &'static str, sources: Vec<web::Hit> },
+    SearchFailed { message: String },
 }
 
 /// Starts a reply; returns an id for `chat_stop`. Events arrive on `on_event`.
 #[tauri::command]
-pub fn chat_send(st: St<'_>, messages: Vec<ChatMessage>, think: Option<bool>, on_event: Channel<StreamEvent>) -> Result<u64, String> {
+pub fn chat_send(
+    app: tauri::AppHandle,
+    st: St<'_>,
+    messages: Vec<ChatMessage>,
+    think: Option<bool>,
+    web: Option<web::WebOptions>,
+    on_event: Channel<StreamEvent>,
+) -> Result<u64, String> {
     if st.engine.current().is_none() {
         return Err("먼저 모델을 불러오세요".into());
     }
@@ -77,7 +89,34 @@ pub fn chat_send(st: St<'_>, messages: Vec<ChatMessage>, think: Option<bool>, on
     let id = st.new_id();
     let cancel = Arc::new(AtomicBool::new(false));
     st.register_cancel(id, cancel.clone());
-    let st2 = st.inner().clone();
+    let st = st.inner().clone();
+    let Some(web) = web else {
+        generate(&st, id, messages, opts, cancel, on_event);
+        return Ok(id);
+    };
+    tauri::async_runtime::spawn(async move {
+        let ch = on_event.clone();
+        let messages = web::augment(&app, &st, messages, &web, &cancel, |p| {
+            let _ = ch.send(match p {
+                web::Progress::Status(status) => StreamEvent::Search { status },
+                web::Progress::Sources { query, engine, hits } => StreamEvent::Sources { query, engine, sources: hits },
+                web::Progress::Failed(message) => StreamEvent::SearchFailed { message },
+            });
+        })
+        .await;
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            st.finish(id);
+            let _ = on_event.send(StreamEvent::Error { message: "검색을 중지했습니다".into() });
+            return;
+        }
+        generate(&st, id, messages, opts, cancel, on_event);
+    });
+    Ok(id)
+}
+
+/// Streams the answer for `messages` to `on_event`.
+fn generate(st: &Arc<AppState>, id: u64, messages: Vec<ChatMessage>, opts: crate::engine::GenOptions, cancel: Arc<AtomicBool>, on_event: Channel<StreamEvent>) {
+    let st2 = st.clone();
     // Coalesce tokens: one IPC message per ~30 ms instead of per token keeps the UI smooth.
     let mut pending: Option<(String, bool)> = None;
     let mut last = std::time::Instant::now();
@@ -115,7 +154,20 @@ pub fn chat_send(st: St<'_>, messages: Vec<ChatMessage>, think: Option<bool>, on
             }
         }),
     );
-    Ok(id)
+}
+
+/// Opens the search browser window (Google), e.g. to sign in or pass a robot check.
+#[tauri::command]
+pub async fn browser_open(app: tauri::AppHandle, url: Option<String>) -> Result<(), String> {
+    let url = url.as_deref().unwrap_or("https://www.google.com/");
+    let url = tauri::Url::parse(url).map_err(|e| e.to_string())?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("http(s) 주소만 열 수 있습니다".into());
+    }
+    let w = web::open_browser(&app, url)?;
+    let _ = w.show();
+    let _ = w.set_focus();
+    Ok(())
 }
 
 #[tauri::command]

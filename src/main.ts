@@ -3,7 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { escapeHtml, renderMarkdown } from "./markdown";
+import { linkCitations, escapeHtml, renderMarkdown } from "./markdown";
 import { previewDocument } from "./preview";
 import { parseSongInput } from "./song";
 
@@ -41,6 +41,18 @@ interface Msg {
   /// Generated song (assistant) / description for a song (user).
   music?: SongMeta;
   for_music?: boolean;
+  /// Web search behind this answer: the pages given to the model, numbered like its [1] citations.
+  sources?: Source[];
+  web_query?: string;
+  web_engine?: string;
+  web_error?: string;
+  /// While searching (not saved).
+  web_status?: string;
+}
+interface Source {
+  title: string;
+  url: string;
+  snippet: string;
 }
 interface SongMeta {
   file: string;
@@ -196,7 +208,10 @@ interface Settings {
 type StreamEvent =
   | { type: "text"; text: string; thinking: boolean }
   | { type: "done"; stats: Stats }
-  | { type: "error"; message: string };
+  | { type: "error"; message: string }
+  | { type: "search"; status: string }
+  | { type: "sources"; query: string; engine: string; sources: Source[] }
+  | { type: "searchfailed"; message: string };
 type DownloadEvent =
   | { type: "progress"; received: number; total: number }
   | { type: "done"; path: string }
@@ -225,6 +240,7 @@ const els = {
   previewWide: $("preview-wide"),
   modeImage: $<HTMLButtonElement>("mode-image"),
   modeMusic: $<HTMLButtonElement>("mode-music"),
+  web: $<HTMLButtonElement>("web-toggle"),
 };
 
 let status: Status | null = null;
@@ -237,6 +253,8 @@ let imageStatus: ImageStatus | null = null;
 let musicJob: { phase: "start" | "starting" | "composing" | "rendering"; started: number } | null = null;
 let musicStatus: MusicStatus | null = null;
 type Mode = "chat" | "image" | "music";
+/// Web search before chat answers.
+let webOn = localStorage.getItem("web") === "1";
 let mode: Mode = ((m) => (m === "image" || m === "music" ? m : "chat"))(localStorage.getItem("mode"));
 /// blob: URLs of loaded songs, by file name.
 const songUrls = new Map<string, string>();
@@ -320,6 +338,8 @@ function updateComposer() {
   const loaded = mode === "image" ? !!imageStatus?.model : mode === "music" ? !!musicStatus?.model : !!status?.engine.model;
   els.modeImage.classList.toggle("on", mode === "image");
   els.modeMusic.classList.toggle("on", mode === "music");
+  els.web.classList.toggle("on", webOn);
+  els.web.classList.toggle("dim", mode !== "chat");
   els.input.placeholder =
     mode === "image"
       ? "만들 이미지를 설명하세요 (영어로 쓰면 더 정확합니다, Enter 생성)"
@@ -353,7 +373,7 @@ function updateComposer() {
         : "이미지 생성 모델을 먼저 고르세요 (모델 창 → 이미지 생성 모델)";
     return;
   }
-  els.hint.textContent = loaded ? "" : status?.engine.loading ? "모델을 불러오는 중입니다…" : "먼저 모델을 불러오세요 (상단 모델 선택 또는 .gguf 파일을 창에 끌어다 놓기)";
+  els.hint.textContent = loaded ? (webOn ? "🌐 웹 검색 켜짐 · 질문하면 브라우저 창에서 검색하고 출처와 함께 답합니다" : "") : status?.engine.loading ? "모델을 불러오는 중입니다…" : "먼저 모델을 불러오세요 (상단 모델 선택 또는 .gguf 파일을 창에 끌어다 놓기)";
 }
 
 async function refreshImageStatus() {
@@ -383,6 +403,13 @@ function setMode(next: Mode) {
 }
 els.modeImage.addEventListener("click", () => setMode("image"));
 els.modeMusic.addEventListener("click", () => setMode("music"));
+els.web.addEventListener("click", () => {
+  if (mode !== "chat") setMode(mode); // back to chat: web search is for chat answers
+  webOn = !webOn;
+  localStorage.setItem("web", webOn ? "1" : "0");
+  updateComposer();
+  els.input.focus();
+});
 
 async function loadModel(path: string) {
   loadProgress = { path, progress: 0 };
@@ -502,6 +529,7 @@ function messageEl(i: number): HTMLElement {
   }
   const el = h(
     `<div class="msg assistant" data-i="${i}">` +
+      `<div class="web"></div>` +
       `<details class="think hidden"><summary>생각 과정</summary><div class="think-body"></div></details>` +
       `<div class="content"></div>` +
       `<div class="msg-foot"><span class="stats"></span><div class="actions">` +
@@ -539,12 +567,14 @@ function updateMessageEl(el: HTMLElement, i: number) {
     updateImageMessage(el, m, streaming);
     return;
   }
+  updateWebBlock(el.querySelector(".web") as HTMLElement, m, streaming);
   let html = renderMarkdown(m.content);
+  if (m.sources?.length) html = linkCitations(html, m.sources);
   if (m.error) html += `<p class="error">⚠ ${escapeHtml(m.error)}</p>`;
   content.innerHTML = html;
-  content.classList.toggle("cursor", streaming);
+  content.classList.toggle("cursor", streaming && !m.web_status);
   const stats = el.querySelector(".stats") as HTMLElement;
-  stats.textContent = m.stats ? statsText(m.stats) : streaming ? (m.content || m.thinking ? "" : "응답 준비 중…") : "";
+  stats.textContent = m.stats ? statsText(m.stats) : streaming ? (m.content || m.thinking || m.web_status ? "" : "응답 준비 중…") : "";
   const actions = el.querySelector(".actions") as HTMLElement;
   actions.classList.toggle("hidden", streaming);
   const isLast = i === chat.messages.length - 1;
@@ -594,6 +624,32 @@ function updateImageMessage(el: HTMLElement, m: Msg, streaming: boolean) {
   (actions.querySelector('[data-act="regen"]') as HTMLElement).classList.toggle("hidden", !isLast);
   (actions.querySelector('[data-act="copy"]') as HTMLElement).textContent = "프롬프트 복사";
   (actions.querySelector('[data-act="media-open"]') as HTMLElement).textContent = "크게 보기";
+}
+
+/// Search progress while working; afterwards the folded list of sources.
+function updateWebBlock(box: HTMLElement, m: Msg, streaming: boolean) {
+  const key = m.web_status && streaming ? "s:" + m.web_status : m.sources?.length ? "r:" + m.sources.length : m.web_error ? "e" : "";
+  if (box.dataset.key === key) return; // keep the user's open/closed state
+  box.dataset.key = key;
+  if (key.startsWith("s:")) {
+    box.innerHTML = `<div class="web-status"><span class="spinner"></span>🌐 ${escapeHtml(m.web_status!)}…</div>`;
+  } else if (key.startsWith("r:")) {
+    const items = m.sources!
+      .map((s, i) => {
+        let host = "";
+        try {
+          host = new URL(s.url).hostname.replace(/^www\./, "");
+        } catch {
+          /* shown without host */
+        }
+        return `<li value="${i + 1}"><a href="${escapeHtml(s.url)}" data-ext="1" title="${escapeHtml(s.snippet)}">${escapeHtml(s.title || s.url)}</a> <span class="muted">${escapeHtml(host)}</span></li>`;
+      })
+      .join("");
+    const q = m.web_query ? ` · “${escapeHtml(m.web_query)}”` : "";
+    box.innerHTML = `<details class="web-sources"><summary>🌐 웹 검색 출처 ${m.sources!.length}개${q}${m.web_engine ? ` · ${escapeHtml(m.web_engine)}` : ""}</summary><ol>${items}</ol></details>`;
+  } else if (key === "e") {
+    box.innerHTML = `<div class="web-status warn">⚠ ${escapeHtml(m.web_error!)}</div>`;
+  } else box.innerHTML = "";
 }
 
 function fmtDuration(sec: number): string {
@@ -779,7 +835,19 @@ async function reply() {
       if (ev.thinking) m.thinking = (m.thinking ?? "") + ev.text;
       else m.content += m.content ? ev.text : ev.text.replace(/^\s+/, "");
       scheduleStreamRender();
+    } else if (ev.type === "search") {
+      m.web_status = ev.status;
+      scheduleStreamRender();
+    } else if (ev.type === "sources") {
+      delete m.web_status;
+      Object.assign(m, { sources: ev.sources, web_query: ev.query, web_engine: ev.engine });
+      scheduleStreamRender();
+    } else if (ev.type === "searchfailed") {
+      delete m.web_status;
+      m.web_error = ev.message;
+      scheduleStreamRender();
     } else {
+      delete m.web_status;
       if (ev.type === "done") m.stats = ev.stats;
       else m.error = ev.message;
       m.content = m.content.trimEnd();
@@ -792,7 +860,9 @@ async function reply() {
     }
   };
   try {
-    const id = await invoke<number>("chat_send", { messages: msgs, think: els.think.checked, onEvent: ch });
+    const today = new Date().toLocaleDateString("ko-KR", { year: "numeric", month: "long", day: "numeric", weekday: "long" });
+    const web = webOn ? { today } : null;
+    const id = await invoke<number>("chat_send", { messages: msgs, think: els.think.checked, web, onEvent: ch });
     // `done` may already have arrived for a very short answer.
     if (m.stats === undefined && m.error === undefined) generating = { id, index };
   } catch (e) {
