@@ -1,7 +1,13 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Main window",
-  "windows": ["main"],
-  "permissions": ["core:default", "dialog:allow-open", "opener:default"]
+  "description": "Main webview only (not the browser pane, which shows remote pages)",
+  "permissions": [
+    "core:default",
+    "dialog:allow-open",
+    "opener:default"
+  ],
+  "webviews": [
+    "main"
+  ]
 }

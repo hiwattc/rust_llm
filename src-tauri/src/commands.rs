@@ -156,7 +156,7 @@ fn generate(st: &Arc<AppState>, id: u64, messages: Vec<ChatMessage>, opts: crate
     );
 }
 
-/// Opens the search browser window (Google), e.g. to sign in or pass a robot check.
+/// Opens the browser pane (Google by default): a source link, or to sign in / pass a robot check.
 #[tauri::command]
 pub async fn browser_open(app: tauri::AppHandle, url: Option<String>) -> Result<(), String> {
     let url = url.as_deref().unwrap_or("https://www.google.com/");
@@ -164,10 +164,35 @@ pub async fn browser_open(app: tauri::AppHandle, url: Option<String>) -> Result<
     if !matches!(url.scheme(), "http" | "https") {
         return Err("http(s) 주소만 열 수 있습니다".into());
     }
-    let w = web::open_browser(&app, url)?;
-    let _ = w.show();
-    let _ = w.set_focus();
-    Ok(())
+    web::open_browser(&app, url).map(|_| ())
+}
+
+/// Where the browser pane's panel is (CSS px of the main page, whose height is `viewport_height`);
+/// hidden without a rect.
+#[tauri::command]
+pub async fn browser_bounds(app: tauri::AppHandle, rect: Option<(f64, f64, f64, f64)>, viewport_height: Option<f64>) -> Result<(), String> {
+    web::set_browser_bounds(&app, rect, viewport_height)
+}
+
+/// back | forward | reload, in the browser pane.
+#[tauri::command]
+pub async fn browser_nav(app: tauri::AppHandle, action: String) -> Result<(), String> {
+    use tauri::Manager;
+    let Some(wv) = app.get_webview(web::BROWSER_LABEL) else { return Ok(()) };
+    match action.as_str() {
+        "back" => wv.eval("history.back()"),
+        "forward" => wv.eval("history.forward()"),
+        "reload" => wv.reload(),
+        _ => return Err("알 수 없는 동작".into()),
+    }
+    .map_err(|e| e.to_string())
+}
+
+/// The page shown in the browser pane, to open it in the default browser.
+#[tauri::command]
+pub async fn browser_url(app: tauri::AppHandle) -> Option<String> {
+    use tauri::Manager;
+    app.get_webview(web::BROWSER_LABEL)?.url().ok().map(|u| u.to_string())
 }
 
 #[tauri::command]

@@ -237,3 +237,5 @@ textarea.input { resize: vertical; min-height: 70px; }
 .web-sources a { color: var(--accent, #6ea8fe); text-decoration: none; }
 .web-sources a:hover { text-decoration: underline; }
 a.cite { font-size: 0.75em; vertical-align: super; text-decoration: none; color: var(--accent, #6ea8fe); margin-left: 1px; }
+.browser-body { background: var(--bg-deep); }
+#br-title { color: var(--text-subtle); font-weight: 500; margin-left: 6px; }

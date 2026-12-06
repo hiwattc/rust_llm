@@ -37,7 +37,7 @@
           <div class="composer-box">
             <button id="mode-image" class="mode-btn" title="이미지 생성 모드 (켜면 입력한 설명으로 이미지를 만듭니다)">🖼</button>
             <button id="mode-music" class="mode-btn" title="음악 생성 모드 (켜면 입력한 설명으로 노래를 만듭니다)">🎵</button>
-            <button id="web-toggle" class="mode-btn" title="웹 검색 (켜면 답하기 전에 브라우저 창에서 검색하고 출처를 붙입니다)">🌐</button>
+            <button id="web-toggle" class="mode-btn" title="웹 검색 (켜면 답하기 전에 오른쪽 브라우저에서 검색하고 출처를 붙입니다)">🌐</button>
             <textarea id="input" rows="1" placeholder="메시지를 입력하세요 (Enter 전송, Shift+Enter 줄바꿈)"></textarea>
             <button id="send" class="send" title="전송">↑</button>
           </div>
@@ -54,6 +54,19 @@
           <button class="close" id="preview-close" title="닫기 (Esc)">✕</button>
         </div>
         <div class="preview-body" id="preview-body"></div>
+      </aside>
+      <aside id="browser" class="preview hidden">
+        <div class="preview-head">
+          <button class="btn ghost small" id="br-back" title="뒤로">←</button>
+          <button class="btn ghost small" id="br-forward" title="앞으로">→</button>
+          <button class="btn ghost small" id="br-reload" title="새로고침">↻</button>
+          <span class="preview-title" id="br-title">브라우저</span>
+          <span class="spacer"></span>
+          <button class="btn ghost small" id="br-wide" title="넓게/좁게">넓게</button>
+          <button class="btn ghost small" id="br-external" title="기본 브라우저에서 열기">외부</button>
+          <button class="close" id="br-close" title="닫기">✕</button>
+        </div>
+        <div class="preview-body browser-body" id="br-body"></div>
       </aside>
     </div>
 

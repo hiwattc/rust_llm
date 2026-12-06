@@ -232,6 +232,10 @@ const els = {
   apiBadge: $("api-badge"),
   overlay: $("overlay"),
   modal: $("modal"),
+  browser: $("browser"),
+  brBody: $("br-body"),
+  brTitle: $("br-title"),
+  brWide: $<HTMLButtonElement>("br-wide"),
   toast: $("toast"),
   app: $("app"),
   preview: $("preview"),
@@ -373,7 +377,7 @@ function updateComposer() {
         : "이미지 생성 모델을 먼저 고르세요 (모델 창 → 이미지 생성 모델)";
     return;
   }
-  els.hint.textContent = loaded ? (webOn ? "🌐 웹 검색 켜짐 · 질문하면 브라우저 창에서 검색하고 출처와 함께 답합니다" : "") : status?.engine.loading ? "모델을 불러오는 중입니다…" : "먼저 모델을 불러오세요 (상단 모델 선택 또는 .gguf 파일을 창에 끌어다 놓기)";
+  els.hint.textContent = loaded ? (webOn ? "🌐 웹 검색 켜짐 · 질문하면 오른쪽 브라우저에서 검색하고 출처와 함께 답합니다" : "") : status?.engine.loading ? "모델을 불러오는 중입니다…" : "먼저 모델을 불러오세요 (상단 모델 선택 또는 .gguf 파일을 창에 끌어다 놓기)";
 }
 
 async function refreshImageStatus() {
@@ -945,7 +949,9 @@ els.messages.addEventListener("click", async (ev) => {
   const a = t.closest("a[data-ext]") as HTMLAnchorElement | null;
   if (a) {
     ev.preventDefault();
-    openUrl(a.href).catch((e) => toast(errText(e), true));
+    // Web search sources open in the browser pane; other links in the default browser.
+    if (a.classList.contains("cite") || a.closest(".web-sources")) invoke("browser_open", { url: a.href }).catch((e) => toast(errText(e), true));
+    else openUrl(a.href).catch((e) => toast(errText(e), true));
     return;
   }
   if (t.dataset.run) {
@@ -1013,6 +1019,7 @@ async function runPreview(doc: string, lang: string) {
   }
   const m = doc.match(/<title[^>]*>([^<]*)<\/title>/i);
   els.previewTitle.textContent = m?.[1].trim() || `미리보기 · ${lang}`;
+  closeBrowser();
   els.preview.classList.remove("hidden");
   els.app.classList.add("with-preview");
   loadPreview();
@@ -1029,7 +1036,7 @@ function loadPreview() {
 
 function closePreview() {
   els.preview.classList.add("hidden");
-  els.app.classList.remove("with-preview", "preview-wide");
+  if (els.browser.classList.contains("hidden")) els.app.classList.remove("with-preview", "preview-wide");
   els.previewBody.replaceChildren();
 }
 
@@ -1041,6 +1048,59 @@ els.previewWide.addEventListener("click", () => {
 });
 $("preview-browser").addEventListener("click", () => {
   if (previewId !== null) invoke("preview_open_browser", { id: previewId }).catch((e) => toast(errText(e), true));
+});
+
+// ---------- browser pane (web search) ----------
+// A second native webview in this window (src-tauri/src/web.rs), laid over #br-body. Native views
+// draw above the page, so it is hidden while a modal is open.
+function browserOpen(): boolean {
+  return !els.browser.classList.contains("hidden");
+}
+
+function placeBrowser() {
+  const hide = !browserOpen() || !els.overlay.classList.contains("hidden");
+  const r = els.brBody.getBoundingClientRect();
+  invoke("browser_bounds", { rect: hide ? null : [r.left, r.top, r.width, r.height], viewportHeight: window.innerHeight }).catch(() => {});
+}
+
+function showBrowser() {
+  if (!els.preview.classList.contains("hidden")) closePreview();
+  els.browser.classList.remove("hidden");
+  els.app.classList.add("with-preview");
+  requestAnimationFrame(placeBrowser);
+}
+
+function closeBrowser() {
+  if (!browserOpen()) return;
+  els.browser.classList.add("hidden");
+  els.app.classList.remove("with-preview", "preview-wide");
+  els.brWide.textContent = "넓게";
+  placeBrowser();
+}
+
+new ResizeObserver(() => browserOpen() && placeBrowser()).observe(els.brBody);
+window.addEventListener("resize", () => browserOpen() && placeBrowser());
+listen("browser-open", showBrowser);
+listen<string>("browser-page", (e) => {
+  try {
+    const u = new URL(e.payload);
+    els.brTitle.textContent = u.hostname.replace(/^www\./, "") + (u.pathname === "/" ? "" : decodeURI(u.pathname));
+  } catch {
+    els.brTitle.textContent = e.payload;
+  }
+  els.brTitle.title = e.payload;
+});
+for (const [id, action] of [["br-back", "back"], ["br-forward", "forward"], ["br-reload", "reload"]]) {
+  $(id).addEventListener("click", () => invoke("browser_nav", { action }).catch((e) => toast(errText(e), true)));
+}
+$("br-close").addEventListener("click", closeBrowser);
+els.brWide.addEventListener("click", () => {
+  const wide = els.app.classList.toggle("preview-wide");
+  els.brWide.textContent = wide ? "좁게" : "넓게";
+});
+$("br-external").addEventListener("click", async () => {
+  const u = await invoke<string | null>("browser_url");
+  if (u) openUrl(u).catch((e) => toast(errText(e), true));
 });
 
 // ---------- composer ----------
@@ -1072,9 +1132,11 @@ function showModal(title: string, body: HTMLElement, foot?: HTMLElement) {
     els.modal.appendChild(foot);
   }
   els.overlay.classList.remove("hidden");
+  if (browserOpen()) placeBrowser(); // hide the native view under the modal
 }
 function closeModal() {
   els.overlay.classList.add("hidden");
+  if (browserOpen()) placeBrowser();
   els.modal.innerHTML = "";
   modalRefresh = null;
 }
@@ -1601,3 +1663,4 @@ getCurrentWebview().onDragDropEvent((ev) => {
     if (!status?.engine.loading) clearInterval(poll);
   }, 500);
 })();
+

@@ -1,9 +1,10 @@
 //! Web search for chat answers.
 //!
-//! The search runs in a visible browser window (Google serves results only to a real browser,
-//! and the user can solve a robot check there). The app reads the result list from that window
-//! with `eval_with_callback`; the window gets no app permissions (the capability covers `main`
-//! only, and remote pages have no command access). If Google gives nothing, Bing's plain HTML
+//! The search runs in a browser pane: a second webview inside the main window, laid over the
+//! right-hand panel of the UI (Google serves results only to a real browser, and the user can
+//! solve a robot check there). The app reads the result list from it with `eval_with_callback`;
+//! the pane gets no app permissions (the capability covers the `main` webview only, and remote
+//! pages have no command access). If Google gives nothing, Bing's plain HTML
 //! page is fetched directly. The top pages' text is then fetched and put in front of the
 //! question, numbered, so the model can cite `[1]`.
 
@@ -15,7 +16,7 @@ use base64::Engine as _;
 use scraper::{ElementRef, Html, Selector};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tauri::{AppHandle, Manager, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Url, Webview, WebviewBuilder, WebviewUrl};
 
 use crate::engine::{GenEvent, GenOptions};
 use crate::state::AppState;
@@ -214,20 +215,61 @@ const BROWSER_UA: Option<&str> =
 #[cfg(not(target_os = "macos"))]
 const BROWSER_UA: Option<&str> = None;
 
-/// Opens the browser window at `url`, or sends the open one there.
-pub fn open_browser(app: &AppHandle, url: Url) -> Result<WebviewWindow, String> {
-    if let Some(w) = app.get_webview_window(BROWSER_LABEL) {
-        w.navigate(url).map_err(|e| e.to_string())?;
-        return Ok(w);
+/// Shows the browser pane at `url` (creating its webview on first use). The UI opens the panel
+/// on `browser-open` and then places the webview over it with `browser_bounds`.
+pub fn open_browser(app: &AppHandle, url: Url) -> Result<Webview, String> {
+    let wv = match app.get_webview(BROWSER_LABEL) {
+        Some(w) => {
+            w.navigate(url).map_err(|e| e.to_string())?;
+            w
+        }
+        None => {
+            let win = app.get_window("main").ok_or("메인 창이 없습니다")?;
+            // Until the UI reports the panel's place: the right part of the window.
+            let scale = win.scale_factor().unwrap_or(1.0);
+            let size = win.inner_size().map(|s| s.to_logical::<f64>(scale)).unwrap_or(LogicalSize::new(1200.0, 800.0));
+            let w = (size.width * 0.45).max(320.0);
+            let mut b = WebviewBuilder::new(BROWSER_LABEL, WebviewUrl::External(url)).on_page_load(|wv, _| {
+                if let Ok(u) = wv.url() {
+                    let _ = wv.app_handle().emit_to("main", "browser-page", u.to_string());
+                }
+            });
+            if let Some(ua) = BROWSER_UA {
+                b = b.user_agent(ua);
+            }
+            win.add_child(b, LogicalPosition::new(size.width - w, 80.0), LogicalSize::new(w, (size.height - 48.0).max(200.0)))
+                .map_err(|e| format!("브라우저를 열지 못했습니다: {e}"))?
+        }
+    };
+    let _ = wv.show();
+    let _ = app.emit_to("main", "browser-open", ());
+    Ok(wv)
+}
+
+/// On macOS the main page starts below the title bar, but a child webview is placed in a view
+/// that spans the title bar too (measured: window content 760 px, page 728 px, pane one title bar
+/// too high). The difference between the two heights is that offset. Elsewhere it is 0.
+fn top_offset(app: &AppHandle, viewport_height: Option<f64>) -> f64 {
+    if !cfg!(target_os = "macos") {
+        return 0.0;
     }
-    let mut b = WebviewWindowBuilder::new(app, BROWSER_LABEL, WebviewUrl::External(url))
-        .title("RustLLM 브라우저 (웹 검색)")
-        .inner_size(1000.0, 780.0)
-        .focused(false);
-    if let Some(ua) = BROWSER_UA {
-        b = b.user_agent(ua);
+    let (Some(win), Some(vh)) = (app.get_window("main"), viewport_height) else { return 0.0 };
+    let scale = win.scale_factor().unwrap_or(1.0);
+    win.inner_size().map_or(0.0, |s| (s.height as f64 / scale - vh).clamp(0.0, 100.0))
+}
+
+/// Places the pane's webview (logical px of the main window); `None` hides it.
+pub fn set_browser_bounds(app: &AppHandle, rect: Option<(f64, f64, f64, f64)>, viewport_height: Option<f64>) -> Result<(), String> {
+    let Some(wv) = app.get_webview(BROWSER_LABEL) else { return Ok(()) };
+    match rect {
+        Some((x, y, w, h)) if w >= 1.0 && h >= 1.0 => {
+            let y = y + top_offset(app, viewport_height);
+            wv.set_position(LogicalPosition::new(x, y)).map_err(|e| e.to_string())?;
+            wv.set_size(LogicalSize::new(w, h)).map_err(|e| e.to_string())?;
+            wv.show().map_err(|e| e.to_string())
+        }
+        _ => wv.hide().map_err(|e| e.to_string()),
     }
-    b.build().map_err(|e| format!("브라우저 창을 열지 못했습니다: {e}"))
 }
 
 /// Reads the result page: `{state, href, hits}`. state: loading | results | empty | blocked | consent.
@@ -278,10 +320,6 @@ async fn google(app: &AppHandle, query: &str, cancel: &AtomicBool, on: &mut impl
         if cancel.load(Ordering::Relaxed) {
             return Err("취소".into());
         }
-        // Closed by the user while searching.
-        if app.get_webview_window(BROWSER_LABEL).is_none() {
-            return Err("브라우저 창이 닫혔습니다".into());
-        }
         tokio::time::sleep(Duration::from_millis(350)).await;
         let Some(page) = eval_json(&win, GOOGLE_JS).await.and_then(|v| serde_json::from_value::<PageState>(v).ok()) else {
             if start.elapsed() > Duration::from_secs(20) && !waiting_user {
@@ -301,9 +339,8 @@ async fn google(app: &AppHandle, query: &str, cancel: &AtomicBool, on: &mut impl
             "blocked" | "consent" => {
                 if !waiting_user {
                     waiting_user = true;
-                    on(Progress::Status("브라우저 창에서 Google 확인(로봇 확인·동의)을 마쳐 주세요".into()));
-                    let _ = win.show();
-                    let _ = win.set_focus();
+                    on(Progress::Status("오른쪽 브라우저에서 Google 확인(로봇 확인·동의)을 마쳐 주세요".into()));
+                    let _ = app.emit_to("main", "browser-open", ());
                 }
                 if start.elapsed() > Duration::from_secs(180) {
                     return Err("Google 확인을 기다리다 시간이 지났습니다".into());
@@ -372,7 +409,7 @@ async fn resolve_google_links(hits: Vec<Hit>) -> Vec<Hit> {
 }
 
 /// Runs `js` (which returns a JSON string) in the window and parses the result.
-async fn eval_json(win: &WebviewWindow, js: &str) -> Option<Value> {
+async fn eval_json(win: &Webview, js: &str) -> Option<Value> {
     let (tx, rx) = tokio::sync::oneshot::channel::<String>();
     let tx = Mutex::new(Some(tx));
     win.eval_with_callback(js, move |s| {
