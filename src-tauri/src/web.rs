@@ -40,6 +40,9 @@ pub struct Hit {
 #[derive(Debug, Clone, Deserialize)]
 pub struct WebOptions {
     pub today: String,
+    /// Go into the top site and read its board / posts (`explore.rs`).
+    #[serde(default)]
+    pub deep: bool,
 }
 
 pub enum Progress {
@@ -81,6 +84,23 @@ pub async fn augment(
     let query = search_query(st, &messages[..=last], cancel).await;
     if cancel.load(Ordering::Relaxed) {
         return messages;
+    }
+
+    if opts.deep {
+        match crate::explore::explore(app, st, &question, &query, &opts.today, cancel, &mut on).await {
+            Ok(prompt) => {
+                messages[last].content = prompt;
+                return messages;
+            }
+            Err(e) if cancel.load(Ordering::Relaxed) => {
+                tracing::info!("explore cancelled: {e}");
+                return messages;
+            }
+            Err(e) => {
+                tracing::info!("explore: {e}");
+                on(Progress::Status(format!("사이트 탐색 실패 ({e}), 검색 결과로 답합니다")));
+            }
+        }
     }
 
     on(Progress::Status(format!("Google에서 '{query}' 검색 중")));
@@ -184,7 +204,7 @@ fn clean_query(raw: &str) -> Option<String> {
 }
 
 /// One short, non-streamed answer from the loaded model (thinking off).
-async fn complete(st: &AppState, messages: Vec<ChatMessage>, max_tokens: u32, cancel: Arc<AtomicBool>) -> Result<String, String> {
+pub(crate) async fn complete(st: &AppState, messages: Vec<ChatMessage>, max_tokens: u32, cancel: Arc<AtomicBool>) -> Result<String, String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let mut tx = Some(tx);
     let mut out = String::new();
@@ -310,7 +330,7 @@ struct PageState {
     hits: Vec<Hit>,
 }
 
-async fn google(app: &AppHandle, query: &str, cancel: &AtomicBool, on: &mut impl FnMut(Progress)) -> Result<Vec<Hit>, String> {
+pub(crate) async fn google(app: &AppHandle, query: &str, cancel: &AtomicBool, on: &mut impl FnMut(Progress)) -> Result<Vec<Hit>, String> {
     let url = Url::parse_with_params("https://www.google.com/search", &[("q", query), ("hl", "ko")]).map_err(|e| e.to_string())?;
     let win = open_browser(app, url)?;
     let start = Instant::now();
@@ -409,7 +429,7 @@ async fn resolve_google_links(hits: Vec<Hit>) -> Vec<Hit> {
 }
 
 /// Runs `js` (which returns a JSON string) in the window and parses the result.
-async fn eval_json(win: &Webview, js: &str) -> Option<Value> {
+pub(crate) async fn eval_json(win: &Webview, js: &str) -> Option<Value> {
     let (tx, rx) = tokio::sync::oneshot::channel::<String>();
     let tx = Mutex::new(Some(tx));
     win.eval_with_callback(js, move |s| {
@@ -494,7 +514,7 @@ async fn page_text(url: &str, max_chars: usize) -> Option<String> {
     (text.chars().count() > 80).then(|| truncate_chars(text, max_chars))
 }
 
-fn truncate_chars(s: &str, max: usize) -> String {
+pub(crate) fn truncate_chars(s: &str, max: usize) -> String {
     match s.char_indices().nth(max) {
         Some((i, _)) => format!("{}…", &s[..i]),
         None => s.to_string(),

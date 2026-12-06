@@ -16,6 +16,7 @@ pub mod images;
 pub mod models;
 pub mod music;
 pub mod preview;
+mod explore;
 mod web;
 pub mod server;
 pub mod state;

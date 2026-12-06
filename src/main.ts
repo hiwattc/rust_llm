@@ -245,6 +245,7 @@ const els = {
   modeImage: $<HTMLButtonElement>("mode-image"),
   modeMusic: $<HTMLButtonElement>("mode-music"),
   web: $<HTMLButtonElement>("web-toggle"),
+  deep: $<HTMLButtonElement>("deep-toggle"),
 };
 
 let status: Status | null = null;
@@ -259,6 +260,8 @@ let musicStatus: MusicStatus | null = null;
 type Mode = "chat" | "image" | "music";
 /// Web search before chat answers.
 let webOn = localStorage.getItem("web") === "1";
+/// Deep search: go into the found site and read its boards and posts (needs web search).
+let deepOn = webOn && localStorage.getItem("deep") === "1";
 let mode: Mode = ((m) => (m === "image" || m === "music" ? m : "chat"))(localStorage.getItem("mode"));
 /// blob: URLs of loaded songs, by file name.
 const songUrls = new Map<string, string>();
@@ -344,6 +347,8 @@ function updateComposer() {
   els.modeMusic.classList.toggle("on", mode === "music");
   els.web.classList.toggle("on", webOn);
   els.web.classList.toggle("dim", mode !== "chat");
+  els.deep.classList.toggle("on", deepOn);
+  els.deep.classList.toggle("dim", mode !== "chat");
   els.input.placeholder =
     mode === "image"
       ? "만들 이미지를 설명하세요 (영어로 쓰면 더 정확합니다, Enter 생성)"
@@ -377,7 +382,12 @@ function updateComposer() {
         : "이미지 생성 모델을 먼저 고르세요 (모델 창 → 이미지 생성 모델)";
     return;
   }
-  els.hint.textContent = loaded ? (webOn ? "🌐 웹 검색 켜짐 · 질문하면 오른쪽 브라우저에서 검색하고 출처와 함께 답합니다" : "") : status?.engine.loading ? "모델을 불러오는 중입니다…" : "먼저 모델을 불러오세요 (상단 모델 선택 또는 .gguf 파일을 창에 끌어다 놓기)";
+  els.hint.textContent = loaded
+    ? deepOn
+      ? "🧭 깊이 탐색 켜짐 · 검색한 사이트에 들어가 게시판·글까지 읽고 답합니다 (20~40초)"
+      : webOn
+        ? "🌐 웹 검색 켜짐 · 질문하면 오른쪽 브라우저에서 검색하고 출처와 함께 답합니다"
+        : "" : status?.engine.loading ? "모델을 불러오는 중입니다…" : "먼저 모델을 불러오세요 (상단 모델 선택 또는 .gguf 파일을 창에 끌어다 놓기)";
 }
 
 async function refreshImageStatus() {
@@ -410,7 +420,18 @@ els.modeMusic.addEventListener("click", () => setMode("music"));
 els.web.addEventListener("click", () => {
   if (mode !== "chat") setMode(mode); // back to chat: web search is for chat answers
   webOn = !webOn;
+  if (!webOn) deepOn = false;
   localStorage.setItem("web", webOn ? "1" : "0");
+  localStorage.setItem("deep", deepOn ? "1" : "0");
+  updateComposer();
+  els.input.focus();
+});
+els.deep.addEventListener("click", () => {
+  if (mode !== "chat") setMode(mode);
+  deepOn = !deepOn;
+  if (deepOn) webOn = true; // deep search is a kind of web search
+  localStorage.setItem("web", webOn ? "1" : "0");
+  localStorage.setItem("deep", deepOn ? "1" : "0");
   updateComposer();
   els.input.focus();
 });
@@ -865,7 +886,7 @@ async function reply() {
   };
   try {
     const today = new Date().toLocaleDateString("ko-KR", { year: "numeric", month: "long", day: "numeric", weekday: "long" });
-    const web = webOn ? { today } : null;
+    const web = webOn ? { today, deep: deepOn } : null;
     const id = await invoke<number>("chat_send", { messages: msgs, think: els.think.checked, web, onEvent: ch });
     // `done` may already have arrived for a very short answer.
     if (m.stats === undefined && m.error === undefined) generating = { id, index };
